@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use locks_core::ids::TaskId;
 use locks_service::application::errors::ApplicationError;
-use locks_service::application::mixed_v2_reducer::reduce_mixed_snapshot;
+use locks_service::application::mixed_v2_reducer::{
+    recheck_mixed_snapshot, reduce_mixed_answer, reduce_mixed_snapshot,
+};
 use locks_service::application::models::{
     MixedRootState, MixedTaskRecord, MixedTaskSnapshot, MixedTaskSnapshotV1, PaymentInvoiceState,
     PaymentOperationalErrorCategory, PaymentProviderCreateRequest, PaymentRequestStateV2,
-    PaymentStateV2, VerificationTaskStatus, VerificationTerminalReason,
+    PaymentStateV2, VerificationTaskStatus, VerificationTerminalReason, payment_recheck_delay,
 };
 use locks_service::application::ports::{
     Clock, EntitlementRepository, MixedTaskClaimer, PaymentProviderClient, PaymentProviderError,
@@ -16,6 +18,7 @@ use locks_service::application::ports::{
 
 use crate::graph_worker::{GraphRetryJitter, apply_observation, next_due as next_graph_due};
 use crate::nexus_http_client::{NexusGraphVerifier, TimedNexusObservation};
+use crate::payment_worker::next_status_request;
 
 const STATUS_REPOLL_SECONDS: i64 = 5;
 const BACKOFF_SECONDS: [u64; 6] = [1, 2, 4, 8, 16, 30];
@@ -98,6 +101,12 @@ impl MixedVerificationWorker {
                 .publish(claim.task, claim_token, revision, shutdown)
                 .await;
         }
+        if matches!(
+            claim.task.status,
+            VerificationTaskStatus::Expired | VerificationTaskStatus::Failed
+        ) {
+            return self.recheck(claim.task, claim_token, shutdown).await;
+        }
         if claim.task.snapshot.as_v1().root != MixedRootState::Pending {
             return self
                 .persist(
@@ -111,26 +120,23 @@ impl MixedVerificationWorker {
                 .await;
         }
         let mut snapshot = claim.task.snapshot;
-        let dispatch_now = self.clock.now();
-        if dispatch_now >= snapshot.as_v1().deadline_at {
-            reduce_mixed_snapshot(snapshot_v1_mut(&mut snapshot), dispatch_now)
-                .map_err(invalid_snapshot)?;
-            return self
-                .persist_or_schedule(
-                    task_id,
-                    claim_token,
-                    revision,
-                    snapshot,
-                    dispatch_now,
-                    shutdown,
-                )
-                .await;
-        }
-
-        if matches!(
-            snapshot.as_v1().payment.invoice,
-            PaymentInvoiceState::Pending
-        ) {
+        let asked_at = self.clock.now();
+        if snapshot.as_v1().payment.invoice == PaymentInvoiceState::Pending {
+            if asked_at >= snapshot.as_v1().deadline_at {
+                reduce_mixed_snapshot(snapshot_v1_mut(&mut snapshot), asked_at)
+                    .map_err(invalid_snapshot)?;
+                return self
+                    .persist_or_schedule(
+                        task_id,
+                        claim_token,
+                        revision,
+                        snapshot,
+                        asked_at,
+                        asked_at,
+                        shutdown,
+                    )
+                    .await;
+            }
             let state = snapshot.as_v1();
             let request = PaymentProviderCreateRequest {
                 bundle_id: state.bundle_id.clone(),
@@ -168,6 +174,7 @@ impl MixedVerificationWorker {
                             claim_token,
                             revision,
                             snapshot,
+                            asked_at,
                             now,
                             shutdown,
                         )
@@ -219,7 +226,7 @@ impl MixedVerificationWorker {
                         | PaymentRequestStateV2::ActiveRecurring
                 ) && status.payment_state != PaymentStateV2::Expired;
                 if !eligible_live {
-                    reduce_mixed_snapshot(snapshot_v1_mut(&mut snapshot), now)
+                    reduce_mixed_answer(snapshot_v1_mut(&mut snapshot), now)
                         .map_err(invalid_snapshot)?;
                     return self
                         .persist_or_schedule(
@@ -227,6 +234,7 @@ impl MixedVerificationWorker {
                             claim_token,
                             revision,
                             snapshot,
+                            asked_at,
                             now,
                             shutdown,
                         )
@@ -251,7 +259,7 @@ impl MixedVerificationWorker {
         let dispatch_now = self.clock.now();
         let deadline = snapshot.as_v1().deadline_at;
         if dispatch_now >= deadline {
-            reduce_mixed_snapshot(snapshot_v1_mut(&mut snapshot), dispatch_now)
+            reduce_mixed_answer(snapshot_v1_mut(&mut snapshot), dispatch_now)
                 .map_err(invalid_snapshot)?;
             return self
                 .persist_or_schedule(
@@ -259,6 +267,7 @@ impl MixedVerificationWorker {
                     claim_token,
                     revision,
                     snapshot,
+                    asked_at,
                     dispatch_now,
                     shutdown,
                 )
@@ -330,9 +339,67 @@ impl MixedVerificationWorker {
         }
         snapshot_v1_mut(&mut snapshot).replace_graph_snapshot(graph);
         let now = self.clock.now();
-        reduce_mixed_snapshot(snapshot_v1_mut(&mut snapshot), now).map_err(invalid_snapshot)?;
-        self.persist_or_schedule(task_id, claim_token, revision, snapshot, now, shutdown)
-            .await
+        reduce_mixed_answer(snapshot_v1_mut(&mut snapshot), now).map_err(invalid_snapshot)?;
+        self.persist_or_schedule(
+            task_id,
+            claim_token,
+            revision,
+            snapshot,
+            asked_at,
+            now,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Asks once more whether a task that ran out of time was paid by its deadline.
+    ///
+    /// The graph is not asked again. Any other answer leaves the task as it ended and only plans
+    /// the next check.
+    async fn recheck(
+        &self,
+        task: MixedTaskRecord,
+        claim_token: uuid::Uuid,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<MixedWorkerTick, ApplicationError> {
+        let ended = task.snapshot.as_v1();
+        let answer = self
+            .provider
+            .invoice_status(&ended.creator, &ended.bundle_id)
+            .await;
+        let now = self.clock.now();
+        let paid = match answer {
+            Ok(status) => recheck_mixed_snapshot(ended, status, now).unwrap_or_else(|error| {
+                tracing::warn!(task_id = %task.task_id, %error, "payment check was not usable");
+                None
+            }),
+            Err(error) => {
+                tracing::debug!(task_id = %task.task_id, kind = ?error.kind, "payment check failed");
+                None
+            }
+        };
+        if let Some(paid) = paid {
+            return self
+                .persist(
+                    task.task_id,
+                    claim_token,
+                    task.evaluator_revision,
+                    MixedTaskSnapshot::V1(paid),
+                    now,
+                    shutdown,
+                )
+                .await;
+        }
+        let ended_at = task.completed_at.unwrap_or(ended.deadline_at);
+        self.schedule(
+            task.task_id,
+            claim_token,
+            task.evaluator_revision,
+            task.snapshot,
+            now,
+            now + payment_recheck_delay(ended_at, now),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -386,10 +453,14 @@ impl MixedVerificationWorker {
                         .schedule(task_id, claim_token, revision, snapshot, observed_at, due)
                         .await;
                 }
-                state.root = MixedRootState::Failed(
-                    VerificationTerminalReason::VerificationUnavailableByDeadline,
-                );
-                state.satisfied_by.clear();
+                state.payment.next_due_at = None;
+                reduce_mixed_snapshot(state, observed_at).map_err(invalid_snapshot)?;
+                if state.root == MixedRootState::Pending {
+                    let due = observed_at + payment_recheck_delay(state.deadline_at, observed_at);
+                    return self
+                        .schedule(task_id, claim_token, revision, snapshot, observed_at, due)
+                        .await;
+                }
             }
         }
         self.persist(
@@ -403,18 +474,27 @@ impl MixedVerificationWorker {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn persist_or_schedule(
         &self,
         task_id: TaskId,
         claim_token: uuid::Uuid,
         revision: u64,
         snapshot: MixedTaskSnapshot,
+        asked_at: time::OffsetDateTime,
         now: time::OffsetDateTime,
         shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<MixedWorkerTick, ApplicationError> {
         if snapshot.as_v1().root != MixedRootState::Pending {
             return self
                 .persist(task_id, claim_token, revision, snapshot, now, shutdown)
+                .await;
+        }
+        let deadline = snapshot.as_v1().deadline_at;
+        if now >= deadline {
+            let due = next_status_request(deadline, asked_at, now);
+            return self
+                .schedule(task_id, claim_token, revision, snapshot, now, due)
                 .await;
         }
         let graph = snapshot
@@ -428,7 +508,7 @@ impl MixedVerificationWorker {
             .unwrap_or(now + time::Duration::seconds(STATUS_REPOLL_SECONDS));
         let due = payment_due
             .min(next_graph_due(&graph, now))
-            .min(snapshot.as_v1().deadline_at)
+            .min(deadline)
             .max(now + time::Duration::milliseconds(1));
         self.schedule(task_id, claim_token, revision, snapshot, now, due)
             .await
@@ -647,6 +727,7 @@ mod tests {
     const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
     const READER: &str = "pubkyorhzqdiexwmi6iidktucgud63ufa5nwtsuzdxe176a8izd6jsqky";
     const NOW: time::OffsetDateTime = datetime!(2026-11-05 12:00:00 UTC);
+    const DEADLINE: time::OffsetDateTime = datetime!(2026-11-05 12:05:00 UTC);
 
     struct FixedClock(Mutex<time::OffsetDateTime>);
 
@@ -670,7 +751,17 @@ mod tests {
         }
     }
 
-    struct StatusProvider(PaymentProviderStatus);
+    struct StatusProvider(Mutex<PaymentProviderStatus>);
+
+    impl StatusProvider {
+        fn new(status: PaymentProviderStatus) -> Self {
+            Self(Mutex::new(status))
+        }
+
+        fn set(&self, status: PaymentProviderStatus) {
+            *self.0.lock().unwrap() = status;
+        }
+    }
 
     #[async_trait]
     impl PaymentProviderClient for StatusProvider {
@@ -690,7 +781,7 @@ mod tests {
             _creator: &CreatorPubky,
             _bundle_id: &BundleId,
         ) -> Result<PaymentProviderStatus, PaymentProviderError> {
-            Ok(self.0.clone())
+            Ok(self.0.lock().unwrap().clone())
         }
     }
 
@@ -727,14 +818,14 @@ mod tests {
         let task = mixed_task();
         repository.insert_mixed_task(task.clone()).await.unwrap();
         let nexus = Arc::new(CountingNexus(AtomicUsize::new(0)));
-        let provider = Arc::new(StatusProvider(provider_status(
+        let provider = Arc::new(StatusProvider::new(provider_status(
             PaymentRequestStateV2::Accepted,
         )));
         let entitlements = Arc::new(InMemoryEntitlementRepository::new());
         let worker = MixedVerificationWorker::new(
             repository.clone(),
             entitlements.clone(),
-            provider,
+            provider.clone(),
             nexus.clone(),
             clock.clone(),
             Arc::new(NoJitter),
@@ -773,7 +864,19 @@ mod tests {
                 .is_none()
         );
 
-        clock.set(NOW + time::Duration::minutes(5));
+        // The provider has not decided at the deadline, so the purchase waits for it.
+        clock.set(DEADLINE);
+        assert_eq!(
+            worker.run_once().await.unwrap(),
+            MixedWorkerTick::RetryScheduled(task.task_id)
+        );
+        assert_eq!(nexus.0.load(Ordering::SeqCst), 1);
+
+        provider.set(PaymentProviderStatus {
+            payment_state: PaymentStateV2::Expired,
+            ..provider_status(PaymentRequestStateV2::Accepted)
+        });
+        clock.set(DEADLINE + time::Duration::minutes(2));
         assert_eq!(
             worker.run_once().await.unwrap(),
             MixedWorkerTick::Terminal(task.task_id)
@@ -786,10 +889,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(expired.status, VerificationTaskStatus::Failed);
+        assert_eq!(expired.status, VerificationTaskStatus::Expired);
         assert_eq!(
             expired.terminal_reason,
-            Some(VerificationTerminalReason::VerificationUnavailableByDeadline)
+            Some(VerificationTerminalReason::PaymentDeadlineExpired)
         );
         assert!(
             entitlements
@@ -829,7 +932,7 @@ mod tests {
         let worker = MixedVerificationWorker::new(
             repository.clone(),
             entitlements.clone(),
-            Arc::new(StatusProvider(status)),
+            Arc::new(StatusProvider::new(status)),
             nexus.clone(),
             clock.clone(),
             Arc::new(NoJitter),
@@ -888,7 +991,7 @@ mod tests {
         let worker = MixedVerificationWorker::new(
             repository.clone(),
             Arc::new(InMemoryEntitlementRepository::new()),
-            Arc::new(StatusProvider(status)),
+            Arc::new(StatusProvider::new(status)),
             nexus.clone(),
             clock.clone(),
             Arc::new(NoJitter),
@@ -936,7 +1039,7 @@ mod tests {
         let worker = MixedVerificationWorker::new(
             repository,
             Arc::new(InMemoryEntitlementRepository::new()),
-            Arc::new(StatusProvider(provider_status(
+            Arc::new(StatusProvider::new(provider_status(
                 PaymentRequestStateV2::Accepted,
             ))),
             nexus.clone(),
@@ -967,7 +1070,7 @@ mod tests {
             let task = mixed_task();
             repository.insert_mixed_task(task.clone()).await.unwrap();
             let nexus = Arc::new(CountingNexus(AtomicUsize::new(0)));
-            let provider = Arc::new(StatusProvider(provider_status(request_state)));
+            let provider = Arc::new(StatusProvider::new(provider_status(request_state)));
             let worker = MixedVerificationWorker::new(
                 repository,
                 Arc::new(InMemoryEntitlementRepository::new()),
@@ -989,6 +1092,191 @@ mod tests {
                 MixedWorkerTick::RetryScheduled(task.task_id)
             );
             assert_eq!(nexus.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    struct Purchase {
+        clock: Arc<FixedClock>,
+        repository: Arc<InMemoryMixedTaskRepository>,
+        entitlements: Arc<InMemoryEntitlementRepository>,
+        provider: Arc<StatusProvider>,
+        nexus: Arc<CountingNexus>,
+        worker: MixedVerificationWorker,
+        task: MixedTaskRecord,
+    }
+
+    impl Purchase {
+        async fn new(status: PaymentProviderStatus) -> Self {
+            let clock = Arc::new(FixedClock(Mutex::new(NOW)));
+            let fence = Arc::new(InMemoryVerificationTaskDeletionFence::with_clock(
+                clock.clone(),
+            ));
+            let repository = Arc::new(InMemoryMixedTaskRepository::with_deletion_fence(fence));
+            let task = mixed_task();
+            repository.insert_mixed_task(task.clone()).await.unwrap();
+            let entitlements = Arc::new(InMemoryEntitlementRepository::new());
+            let provider = Arc::new(StatusProvider::new(status));
+            let nexus = Arc::new(CountingNexus(AtomicUsize::new(0)));
+            let worker = MixedVerificationWorker::new(
+                repository.clone(),
+                entitlements.clone(),
+                provider.clone(),
+                nexus.clone(),
+                clock.clone(),
+                Arc::new(NoJitter),
+                "mixed-worker".to_owned(),
+                time::Duration::minutes(1),
+            );
+            Self {
+                clock,
+                repository,
+                entitlements,
+                provider,
+                nexus,
+                worker,
+                task,
+            }
+        }
+
+        /// Runs all due work at `now` and returns the task's status.
+        async fn run_at(&self, now: time::OffsetDateTime) -> VerificationTaskStatus {
+            self.clock.set(now);
+            while self.worker.run_once().await.unwrap() != MixedWorkerTick::Idle {}
+            let snapshot = self.task.snapshot.as_v1();
+            self.repository
+                .get_mixed_task_by_handle(&snapshot.creator, &snapshot.bundle_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        }
+
+        async fn satisfied_by(&self) -> Option<Vec<locks_core::verification::SatisfiedByV2>> {
+            let snapshot = self.task.snapshot.as_v1();
+            self.entitlements
+                .get_verified_proof_bundle_v2(&snapshot.creator, &snapshot.bundle_id)
+                .await
+                .unwrap()
+                .map(|entitlement| entitlement.satisfied_by)
+        }
+    }
+
+    /// A full payment that was first seen just before the deadline and last seen at `now`.
+    fn payment(now: time::OffsetDateTime, confirmations: u8) -> PaymentProviderStatus {
+        let sample = |observed_at| PaymentSampleV2 {
+            observed_at,
+            status: if confirmations == 0 {
+                PaymentSampleStatusV2::Detected
+            } else {
+                PaymentSampleStatusV2::Confirmed
+            },
+            outpoint: Some(BitcoinOutpointV2 {
+                txid: "12".repeat(32),
+                vout: 0,
+            }),
+            confirmations,
+            amount_matched: true,
+        };
+        PaymentProviderStatus {
+            payment_state: if confirmations == 0 {
+                PaymentStateV2::Detected
+            } else {
+                PaymentStateV2::Confirmed
+            },
+            current_sample: Some(sample(now)),
+            first_threshold_satisfied: (confirmations > 0)
+                .then(|| sample(DEADLINE - time::Duration::seconds(1))),
+            ..provider_status(PaymentRequestStateV2::Accepted)
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_payment_is_asked_about_after_the_deadline() {
+        let purchase = Purchase::new(provider_status(PaymentRequestStateV2::Proposed)).await;
+        purchase.run_at(NOW).await;
+        purchase
+            .run_at(DEADLINE - time::Duration::seconds(10))
+            .await;
+
+        // The payment arrives in time, but nobody asks the graph before the deadline.
+        for minutes in [0, 1, 60] {
+            let now = DEADLINE + time::Duration::minutes(minutes);
+            purchase.provider.set(payment(now, 0));
+            assert_eq!(purchase.run_at(now).await, VerificationTaskStatus::Pending);
+        }
+        assert_eq!(purchase.satisfied_by().await, None);
+
+        let confirmed_at = DEADLINE + time::Duration::hours(3);
+        purchase.provider.set(payment(confirmed_at, 1));
+        assert_eq!(
+            purchase.run_at(confirmed_at).await,
+            VerificationTaskStatus::Completed
+        );
+        assert_eq!(
+            purchase.satisfied_by().await,
+            Some(vec![locks_core::verification::SatisfiedByV2::Payment])
+        );
+        assert_eq!(purchase.nexus.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn purchase_that_ran_out_of_time_completes_when_its_payment_becomes_known() {
+        for known_after in [
+            time::Duration::minutes(4),
+            time::Duration::hours(1),
+            time::Duration::days(2),
+        ] {
+            let purchase = Purchase::new(provider_status(PaymentRequestStateV2::Accepted)).await;
+            purchase.run_at(NOW).await;
+            purchase.run_at(NOW + time::Duration::seconds(6)).await;
+            assert_eq!(purchase.nexus.0.load(Ordering::SeqCst), 1);
+
+            purchase.provider.set(PaymentProviderStatus {
+                payment_state: PaymentStateV2::Expired,
+                ..provider_status(PaymentRequestStateV2::Accepted)
+            });
+            let ended_at = DEADLINE + time::Duration::minutes(2);
+            assert_eq!(
+                purchase.run_at(ended_at).await,
+                VerificationTaskStatus::Expired
+            );
+            assert_eq!(
+                purchase.run_at(ended_at + time::Duration::minutes(1)).await,
+                VerificationTaskStatus::Expired
+            );
+            assert_eq!(purchase.satisfied_by().await, None);
+
+            let known_at = DEADLINE + known_after;
+            purchase.provider.set(payment(known_at, 1));
+            assert_eq!(
+                purchase.run_at(known_at).await,
+                VerificationTaskStatus::Completed
+            );
+            assert_eq!(
+                purchase.satisfied_by().await,
+                Some(vec![locks_core::verification::SatisfiedByV2::Payment])
+            );
+            assert_eq!(purchase.nexus.0.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn declined_purchase_stays_final() {
+        for request_state in [
+            PaymentRequestStateV2::Rejected,
+            PaymentRequestStateV2::Canceled,
+        ] {
+            let purchase = Purchase::new(provider_status(request_state)).await;
+            purchase.run_at(NOW).await;
+            assert_eq!(
+                purchase.run_at(NOW + time::Duration::seconds(6)).await,
+                VerificationTaskStatus::Expired
+            );
+
+            let now = DEADLINE + time::Duration::hours(1);
+            purchase.provider.set(payment(now, 1));
+            assert_eq!(purchase.run_at(now).await, VerificationTaskStatus::Expired);
+            assert_eq!(purchase.satisfied_by().await, None);
         }
     }
 

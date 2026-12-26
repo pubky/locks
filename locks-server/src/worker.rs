@@ -1,5 +1,6 @@
 use locks_core::ids::{LockServerPubky, TaskId};
 use locks_service::application::errors::ApplicationError;
+use locks_service::application::models::payment_recheck_delay;
 use locks_service::application::ports::{
     Clock, ContentLockRepository, CriterionVerifier, EntitlementRepository,
     VerificationTaskClaimer, VerificationTaskRepository,
@@ -138,6 +139,10 @@ impl<'a> VerificationWorker<'a> {
 
         let task_id = claim.task.task_id;
         let claim_token = claim.claim_token;
+        let ran_out_of_time_at = claim
+            .task
+            .completed_at
+            .filter(|_| claim.task.is_out_of_time());
         let is_paykit_payment = claim.task.submitted_proof_bundle.proofs.len() == 1
             && claim.task.submitted_proof_bundle.proofs[0].verifier_type
                 == locks_core::lock_policy::VerifierType::PaykitPayment;
@@ -217,10 +222,13 @@ impl<'a> VerificationWorker<'a> {
                 );
                 let retry_scheduled_at = self.clock.now();
                 let next_attempt_at = retry_scheduled_at
-                    + retry_delay(
-                        is_paykit_payment,
-                        self.paykit_payment_retry_interval_seconds,
-                    );
+                    + match ran_out_of_time_at {
+                        Some(ended_at) => payment_recheck_delay(ended_at, retry_scheduled_at),
+                        None => retry_delay(
+                            is_paykit_payment,
+                            self.paykit_payment_retry_interval_seconds,
+                        ),
+                    };
                 let retry_started = std::time::Instant::now();
                 let updated = match self
                     .claimer
@@ -503,8 +511,8 @@ mod invoice_tests;
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use locks_core::ids::{
@@ -514,11 +522,13 @@ mod tests {
         AccessPolicy, CONTENT_LOCK_VERSION, ContentLock, Criterion, GuardedResource, LockLogic,
         LockServerConfig, VerifierType,
     };
-    use locks_core::verification::{Proof, SUBMITTED_PROOF_BUNDLE_VERSION, SubmittedProofBundle};
+    use locks_core::verification::{
+        CriterionVerificationResult, Proof, SUBMITTED_PROOF_BUNDLE_VERSION, SubmittedProofBundle,
+    };
     use locks_service::application::errors::ApplicationError;
     use locks_service::application::models::{
         CriterionVerificationOutcome, CriterionVerificationRequest, VerificationTaskRecord,
-        VerificationTaskStatus,
+        VerificationTaskStatus, VerificationTerminalReason,
     };
     use locks_service::application::ports::{
         Clock, ContentLockRepository, CriterionVerifier, EntitlementRepository,
@@ -751,6 +761,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_completes_an_expired_task_once_its_payment_becomes_known() {
+        for reason in [
+            VerificationTerminalReason::ProposalExpired,
+            VerificationTerminalReason::PaymentDeadlineExpired,
+        ] {
+            let fixture = WorkerFixture::new(paykit_content_lock()).await;
+            fixture.seed_task().await;
+            let verifier = PaymentVerifier(Mutex::new(PaymentResult::Ended(reason)));
+            let worker = fixture.worker_with_paykit_verifier(&verifier, 3);
+            let run_after = async |wait: time::Duration| {
+                *fixture.clock.0.lock().unwrap() = submitted_at() + wait;
+                worker.run_once().await.unwrap()
+            };
+            let stored = async || {
+                fixture
+                    .tasks
+                    .get_verification_task(&task_id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let has_access = async || {
+                fixture
+                    .entitlements
+                    .get_verified_proof_bundle(&creator(), &bundle_id())
+                    .await
+                    .unwrap()
+                    .is_some()
+            };
+
+            run_after(time::Duration::ZERO).await;
+            let expired = stored().await;
+            assert_eq!(expired.status, VerificationTaskStatus::Expired);
+            assert_eq!(
+                run_after(time::Duration::seconds(44)).await,
+                WorkerTick::Idle
+            );
+
+            // Neither the same answer nor a useless one changes what the buyer sees.
+            for (seconds, result) in [
+                (45, PaymentResult::Ended(reason)),
+                (90, PaymentResult::Unknown),
+            ] {
+                *verifier.0.lock().unwrap() = result;
+                assert_eq!(
+                    run_after(time::Duration::seconds(seconds)).await,
+                    WorkerTick::RetryScheduled(task_id())
+                );
+                assert_eq!(stored().await, expired);
+                assert!(!has_access().await);
+            }
+
+            *verifier.0.lock().unwrap() = PaymentResult::Paid;
+            let known_after = time::Duration::days(2);
+            assert_eq!(
+                run_after(known_after).await,
+                WorkerTick::Completed(task_id())
+            );
+            let completed = stored().await;
+            assert_eq!(completed.status, VerificationTaskStatus::Completed);
+            assert_eq!(completed.terminal_reason, None);
+            assert!(has_access().await);
+            assert_eq!(
+                run_after(known_after + time::Duration::hours(2)).await,
+                WorkerTick::Idle
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_leaves_declined_and_old_tasks_as_they_ended() {
+        for (reason, paid_after) in [
+            (
+                VerificationTerminalReason::PaymentRequestRejected,
+                time::Duration::hours(1),
+            ),
+            (
+                VerificationTerminalReason::PaymentRequestCanceled,
+                time::Duration::hours(1),
+            ),
+            (
+                VerificationTerminalReason::ProposalExpired,
+                time::Duration::days(8),
+            ),
+        ] {
+            let fixture = WorkerFixture::new(paykit_content_lock()).await;
+            fixture.seed_task().await;
+            let verifier = PaymentVerifier(Mutex::new(PaymentResult::Ended(reason)));
+            let worker = fixture.worker_with_paykit_verifier(&verifier, 3);
+            worker.run_once().await.unwrap();
+
+            *verifier.0.lock().unwrap() = PaymentResult::Paid;
+            *fixture.clock.0.lock().unwrap() = submitted_at() + paid_after;
+            assert_eq!(worker.run_once().await.unwrap(), WorkerTick::Idle);
+            let stored = fixture
+                .tasks
+                .get_verification_task(&task_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.status, VerificationTaskStatus::Expired);
+            assert_eq!(stored.terminal_reason, Some(reason));
+        }
+    }
+
+    #[tokio::test]
     async fn worker_fails_closed_on_invalid_paykit_status_response() {
         let fixture = WorkerFixture::new(content_lock(true)).await;
         fixture.seed_task().await;
@@ -908,7 +1024,7 @@ mod tests {
                 content_locks: InMemoryContentLockRepository::new(),
                 entitlements: InMemoryEntitlementRepository::new(),
                 verifier: DevStaticVerifier,
-                clock: FixedClock(submitted_at()),
+                clock: FixedClock(Mutex::new(submitted_at())),
             }
         }
 
@@ -925,7 +1041,7 @@ mod tests {
                 content_locks: InMemoryContentLockRepository::new(),
                 entitlements: InMemoryEntitlementRepository::new(),
                 verifier: DevStaticVerifier,
-                clock: FixedClock(submitted_at()),
+                clock: FixedClock(Mutex::new(submitted_at())),
             };
             fixture.seed_content_lock(content_lock).await;
             fixture
@@ -1028,11 +1144,45 @@ mod tests {
         }
     }
 
-    struct FixedClock(time::OffsetDateTime);
+    struct FixedClock(Mutex<time::OffsetDateTime>);
 
     impl Clock for FixedClock {
         fn now(&self) -> time::OffsetDateTime {
-            self.0
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// Reports the state of a payment that a test can change.
+    struct PaymentVerifier(Mutex<PaymentResult>);
+
+    #[derive(Clone, Copy)]
+    enum PaymentResult {
+        Ended(VerificationTerminalReason),
+        Unknown,
+        Paid,
+    }
+
+    #[async_trait]
+    impl CriterionVerifier for PaymentVerifier {
+        async fn verify(
+            &self,
+            request: CriterionVerificationRequest,
+        ) -> Result<CriterionVerificationOutcome, ApplicationError> {
+            match *self.0.lock().unwrap() {
+                PaymentResult::Ended(reason) => {
+                    Ok(CriterionVerificationOutcome::TerminalUnsatisfied(reason))
+                }
+                PaymentResult::Unknown => Err(ApplicationError::PaykitPaymentStatusInvalidResponse),
+                PaymentResult::Paid => Ok(CriterionVerificationOutcome::Satisfied(
+                    CriterionVerificationResult {
+                        criterion_id: request.criterion.criterion_id,
+                        satisfied: true,
+                        verified_at: request.verified_at,
+                        verified_by: request.verified_by,
+                        verifier_type: request.criterion.verifier_type,
+                    },
+                )),
+            }
         }
     }
 
