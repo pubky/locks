@@ -1293,14 +1293,20 @@ mod tests {
     #[tokio::test]
     async fn late_payment_never_gives_access_and_checks_stop_after_seven_days() {
         let purchases = Purchases::new(Box::new(|bundle, now| {
-            Ok(if now < DEADLINE + MINUTE * 2 {
+            // The full amount arrives and is confirmed, but only after the deadline.
+            let paid_late = PaymentProviderStatus {
+                first_threshold_satisfied: None,
+                ..payment(bundle, DEADLINE + SECOND, 1, 1)
+            };
+            Ok(if now <= DEADLINE {
                 proposed(bundle)
+            } else if now < DEADLINE + MINUTE * 2 {
+                paid_late
             } else {
-                answer(
-                    bundle,
-                    PaymentRequestStateV2::Accepted,
-                    PaymentStateV2::Expired,
-                )
+                PaymentProviderStatus {
+                    payment_state: PaymentStateV2::Expired,
+                    ..paid_late
+                }
             })
         }));
         admit(&purchases.repository).await;
@@ -1324,6 +1330,83 @@ mod tests {
             let wait = pair[1] - pair[0];
             assert!(wait >= FIRST_PAYMENT_RECHECK_DELAY && wait <= MINUTE * 61);
         }
+    }
+
+    #[tokio::test]
+    async fn restarted_worker_completes_with_the_entitlement_that_was_already_written() {
+        let purchases = Purchases::new(Box::new(|bundle, now| {
+            Ok(if now < DEADLINE + MINUTE * 30 {
+                unpaid(bundle, now)
+            } else {
+                payment(bundle, DEADLINE, 1, 1)
+            })
+        }));
+        let task_id = admit(&purchases.repository).await.task_id;
+        purchases.run_until(DEADLINE + MINUTE * 29, SECOND).await;
+        assert_eq!(
+            purchases.task(BUNDLE).await.status,
+            VerificationTaskStatus::Expired
+        );
+
+        // A worker writes the entitlement and stops before it can record that.
+        let now = DEADLINE + MINUTE * 35;
+        purchases.clock.set(now);
+        let claim = purchases
+            .repository
+            .claim_next_payment_task("stopped-worker", now, now + MINUTE * 10)
+            .await
+            .unwrap()
+            .unwrap();
+        let ended = claim.task.snapshot.as_v1();
+        let paid = recheck_payment_snapshot(ended, payment(&ended.bundle_id, DEADLINE, 1, 1), now)
+            .unwrap()
+            .unwrap();
+        let written = purchases
+            .repository
+            .persist_claimed_payment_snapshot(
+                &task_id,
+                "stopped-worker",
+                &claim.claim_token,
+                now,
+                claim.task.evaluator_revision,
+                PaymentTaskSnapshot::V1(paid),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .entitlement_to_publish
+            .unwrap();
+        purchases
+            .entitlements
+            .insert_verified_proof_bundle_v2(written.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            purchases.worker.run_once().await.unwrap(),
+            PaymentWorkerTick::Idle
+        );
+
+        purchases.clock.set(now + MINUTE * 10);
+        assert_eq!(
+            purchases.worker.run_once().await.unwrap(),
+            PaymentWorkerTick::Terminal(task_id)
+        );
+        assert_eq!(
+            purchases.task(BUNDLE).await.status,
+            VerificationTaskStatus::Completed
+        );
+        assert_eq!(
+            purchases
+                .entitlements
+                .get_verified_proof_bundle_v2(&written.creator, &written.bundle_id)
+                .await
+                .unwrap(),
+            Some(written)
+        );
+        assert_eq!(
+            purchases.worker.run_once().await.unwrap(),
+            PaymentWorkerTick::Idle
+        );
     }
 
     #[tokio::test]
