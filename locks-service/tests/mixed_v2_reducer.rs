@@ -7,12 +7,15 @@ use locks_core::lock_policy::{
 use locks_core::verification::{
     SUBMITTED_PROOF_BUNDLE_V2_VERSION, SatisfiedByV2, SubmittedProofBundleV2,
 };
-use locks_service::application::mixed_v2_reducer::reduce_mixed_snapshot;
+use locks_service::application::mixed_v2_reducer::{
+    recheck_mixed_snapshot, reduce_mixed_answer, reduce_mixed_snapshot,
+};
 use locks_service::application::models::{
     BitcoinOutpointV2, GraphObservationOutcome, MixedRootState, MixedTaskSnapshot,
-    MixedTaskSnapshotV1, PaymentAssetV2, PaymentOperationalErrorCategory, PaymentProviderStatus,
-    PaymentRequestStateV2, PaymentRootState, PaymentSampleStatusV2, PaymentSampleV2,
-    PaymentStateV2, PaymentTaskSnapshot, UsdtArbitrumEvidenceV2, VerificationTerminalReason,
+    MixedTaskSnapshotV1, PAYMENT_RECHECK_PERIOD, PaymentAssetV2, PaymentOperationalErrorCategory,
+    PaymentProviderStatus, PaymentRequestStateV2, PaymentRootState, PaymentSampleStatusV2,
+    PaymentSampleV2, PaymentStateV2, PaymentTaskSnapshot, UsdtArbitrumEvidenceV2,
+    VerificationTerminalReason,
 };
 use locks_service::application::ports::ProviderV2EvaluatorSnapshot;
 use time::macros::datetime;
@@ -494,6 +497,209 @@ fn outstanding_payment_outage_takes_precedence_over_graph_false_at_deadline() {
         mixed.root,
         MixedRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline)
     );
+}
+
+fn with_status(status: PaymentProviderStatus) -> MixedTaskSnapshotV1 {
+    let mut mixed = snapshot();
+    mixed
+        .apply_create_response(
+            status.invoice_created_at,
+            status.proposal_expires_at,
+            status.deadline,
+        )
+        .unwrap();
+    mixed.apply_payment_status(status).unwrap();
+    mixed
+}
+
+/// A payment that the provider has seen, but that does not have its confirmations yet.
+fn detected(observed_at: time::OffsetDateTime) -> PaymentProviderStatus {
+    let mut status = status(
+        PaymentRequestStateV2::Accepted,
+        PaymentStateV2::Detected,
+        None,
+    );
+    status.current_sample = Some(PaymentSampleV2 {
+        observed_at,
+        ..detected_sample(true)
+    });
+    status
+}
+
+fn paid_at(observed_at: time::OffsetDateTime) -> PaymentProviderStatus {
+    status(
+        PaymentRequestStateV2::Accepted,
+        PaymentStateV2::Confirmed,
+        Some(PaymentSampleV2 {
+            observed_at,
+            status: PaymentSampleStatusV2::Confirmed,
+            confirmations: 1,
+            ..detected_sample(true)
+        }),
+    )
+}
+
+#[test]
+fn undecided_payment_stays_pending_after_the_deadline() {
+    let after = DEADLINE + time::Duration::seconds(1);
+    for answer in [
+        status(
+            PaymentRequestStateV2::Proposed,
+            PaymentStateV2::Undetected,
+            None,
+        ),
+        status(
+            PaymentRequestStateV2::Accepted,
+            PaymentStateV2::Undetected,
+            None,
+        ),
+        detected(after),
+    ] {
+        let mut mixed = with_status(answer);
+        reduce_mixed_answer(&mut mixed, after).unwrap();
+        assert_eq!(mixed.root, MixedRootState::Pending);
+        reduce_mixed_answer(&mut mixed, DEADLINE + PAYMENT_RECHECK_PERIOD).unwrap();
+        assert!(mixed.root.is_out_of_time());
+    }
+}
+
+#[test]
+fn invalid_graph_response_does_not_end_an_undecided_payment() {
+    let mut mixed = with_status(status(
+        PaymentRequestStateV2::Accepted,
+        PaymentStateV2::Undetected,
+        None,
+    ));
+    let mut graph = mixed.graph_snapshot().unwrap();
+    graph
+        .terminalize_invalid_nexus_response(
+            0,
+            DEADLINE - time::Duration::seconds(1),
+            "https://nexus.example".to_owned(),
+            Some(200),
+        )
+        .unwrap();
+    mixed.replace_graph_snapshot(graph);
+    reduce_mixed_answer(&mut mixed, DEADLINE).unwrap();
+    assert_eq!(mixed.root, MixedRootState::Pending);
+
+    mixed.apply_payment_status(paid_at(DEADLINE)).unwrap();
+    reduce_mixed_answer(&mut mixed, DEADLINE + time::Duration::hours(1)).unwrap();
+    assert_eq!(mixed.root, MixedRootState::Satisfied);
+    assert_eq!(mixed.satisfied_by, vec![SatisfiedByV2::Payment]);
+}
+
+#[test]
+fn graph_condition_met_after_the_deadline_does_not_count() {
+    let mut mixed = with_status(detected(DEADLINE - time::Duration::seconds(1)));
+    reduce_mixed_answer(&mut mixed, DEADLINE).unwrap();
+    assert_eq!(mixed.root, MixedRootState::Pending);
+    assert!(
+        mixed
+            .record_graph_observation(
+                0,
+                GraphObservationOutcome::True,
+                DEADLINE + time::Duration::seconds(1),
+            )
+            .is_err()
+    );
+
+    // Only the payment can still complete the purchase.
+    mixed.apply_payment_status(paid_at(DEADLINE)).unwrap();
+    reduce_mixed_answer(&mut mixed, DEADLINE + time::Duration::hours(3)).unwrap();
+    assert_eq!(mixed.satisfied_by, vec![SatisfiedByV2::Payment]);
+}
+
+#[test]
+fn payment_first_seen_after_the_deadline_never_skips_its_confirmations() {
+    let mut mixed = with_status(status(
+        PaymentRequestStateV2::Proposed,
+        PaymentStateV2::Undetected,
+        None,
+    ));
+    mixed
+        .record_graph_observation(
+            0,
+            GraphObservationOutcome::True,
+            DEADLINE - time::Duration::seconds(1),
+        )
+        .unwrap();
+    let now = DEADLINE + time::Duration::seconds(5);
+    mixed.apply_payment_status(detected(now)).unwrap();
+    reduce_mixed_answer(&mut mixed, now).unwrap();
+    assert_eq!(mixed.root, MixedRootState::Pending);
+}
+
+#[test]
+fn payment_made_by_the_deadline_completes_a_purchase_that_ran_out_of_time() {
+    for root in [
+        MixedRootState::Expired(VerificationTerminalReason::ProposalExpired),
+        MixedRootState::Expired(VerificationTerminalReason::PaymentDeadlineExpired),
+        MixedRootState::Expired(VerificationTerminalReason::GraphConditionNotObservedByDeadline),
+        MixedRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline),
+    ] {
+        let mut ended = with_status(status(
+            PaymentRequestStateV2::Proposed,
+            PaymentStateV2::Undetected,
+            None,
+        ));
+        ended.root = root;
+        let now = DEADLINE + time::Duration::days(2);
+        for paid in [DEADLINE - time::Duration::seconds(1), DEADLINE] {
+            let checked = recheck_mixed_snapshot(&ended, paid_at(paid), now)
+                .unwrap()
+                .expect("a payment in time completes the purchase");
+            assert_eq!(checked.root, MixedRootState::Satisfied);
+            assert_eq!(checked.satisfied_by, vec![SatisfiedByV2::Payment]);
+            checked.validate_progress_from(&ended).unwrap();
+        }
+        assert!(
+            recheck_mixed_snapshot(&ended, paid_at(DEADLINE + time::Duration::seconds(1)), now)
+                .is_err()
+        );
+        assert_eq!(
+            recheck_mixed_snapshot(
+                &ended,
+                status(
+                    PaymentRequestStateV2::Accepted,
+                    PaymentStateV2::Expired,
+                    None
+                ),
+                now
+            )
+            .unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn declined_canceled_and_failed_purchases_stay_final() {
+    for root in [
+        MixedRootState::Expired(VerificationTerminalReason::PaymentRequestRejected),
+        MixedRootState::Expired(VerificationTerminalReason::PaymentRequestCanceled),
+        MixedRootState::Failed(VerificationTerminalReason::InvalidVerifierResponse),
+        MixedRootState::Failed(VerificationTerminalReason::VerificationConflict),
+    ] {
+        let mut ended = with_status(status(
+            PaymentRequestStateV2::Proposed,
+            PaymentStateV2::Undetected,
+            None,
+        ));
+        ended.root = root;
+        assert_eq!(
+            recheck_mixed_snapshot(
+                &ended,
+                paid_at(DEADLINE),
+                DEADLINE + time::Duration::minutes(1)
+            )
+            .unwrap(),
+            None
+        );
+        let mut changed = ended.clone();
+        changed.root = MixedRootState::Pending;
+        assert!(changed.validate_progress_from(&ended).is_err());
+    }
 }
 
 fn snapshot() -> MixedTaskSnapshotV1 {

@@ -194,6 +194,39 @@ impl VerificationTerminalReason {
             _ => None,
         }
     }
+
+    /// Whether only the passing of time ended the attempt.
+    ///
+    /// A payment that was made by the deadline still counts then, even if it becomes known later.
+    pub const fn is_time_limit(self) -> bool {
+        matches!(
+            self,
+            Self::ProposalExpired
+                | Self::PaymentDeadlineExpired
+                | Self::GraphConditionNotObservedByDeadline
+                | Self::VerificationUnavailableByDeadline
+        )
+    }
+}
+
+/// How long after its deadline an attempt is still checked for a payment that was made in time.
+///
+/// Paykit looks for such payments for seven days. The extra hour leaves room for one last check.
+pub const PAYMENT_RECHECK_PERIOD: time::Duration = time::Duration::hours(7 * 24 + 1);
+
+/// First and shortest wait between two checks after the deadline.
+///
+/// Paykit decides about unpaid purchases two minutes after the deadline. With this wait, Locks shows
+/// that within three minutes.
+pub const FIRST_PAYMENT_RECHECK_DELAY: time::Duration = time::Duration::seconds(45);
+
+const LONGEST_PAYMENT_RECHECK_DELAY: time::Duration = time::Duration::hours(1);
+
+/// Returns the wait before the next payment check, given when the attempt ran out of time.
+pub fn payment_recheck_delay(since: OffsetDateTime, now: OffsetDateTime) -> time::Duration {
+    let elapsed: time::Duration = now - since;
+    let tenth: time::Duration = elapsed / 10_i32;
+    tenth.clamp(FIRST_PAYMENT_RECHECK_DELAY, LONGEST_PAYMENT_RECHECK_DELAY)
 }
 
 /// Closed criterion-verifier decision used by completion orchestration.
@@ -319,8 +352,18 @@ impl VerificationTaskRecord {
         self.validate_transition(VerificationTaskStatus::PublishingEntitlement)?;
         let mut transitioned = self.clone();
         transitioned.status = VerificationTaskStatus::PublishingEntitlement;
+        transitioned.completed_at = None;
+        transitioned.terminal_reason = None;
         transitioned.entitlement_to_publish = Some(entitlement);
         Ok(transitioned)
+    }
+
+    /// Whether the attempt ran out of time and may still turn out to be paid by its deadline.
+    pub fn is_out_of_time(&self) -> bool {
+        self.status == VerificationTaskStatus::Expired
+            && self
+                .terminal_reason
+                .is_some_and(VerificationTerminalReason::is_time_limit)
     }
 
     /// Marks publication complete only after equivalent entitlement read-back.
@@ -371,7 +414,7 @@ impl VerificationTaskRecord {
                 | (InProgress, Failed)
                 | (InProgress, Expired)
                 | (PublishingEntitlement, Completed)
-        );
+        ) || (next == PublishingEntitlement && self.is_out_of_time());
 
         if allowed {
             Ok(())
@@ -507,6 +550,28 @@ mod graph_terminal_reason_tests {
                 Some(expected)
             );
             assert_eq!(expected.as_str(), value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod payment_recheck_tests {
+    use time::{Duration, OffsetDateTime};
+
+    use super::payment_recheck_delay;
+
+    #[test]
+    fn payment_checks_become_rarer_up_to_one_an_hour() {
+        let since = OffsetDateTime::UNIX_EPOCH;
+        for (elapsed, expected) in [
+            (Duration::ZERO, Duration::seconds(45)),
+            (Duration::minutes(5), Duration::seconds(45)),
+            (Duration::minutes(10), Duration::minutes(1)),
+            (Duration::hours(1), Duration::minutes(6)),
+            (Duration::hours(10), Duration::hours(1)),
+            (Duration::days(6), Duration::hours(1)),
+        ] {
+            assert_eq!(payment_recheck_delay(since, since + elapsed), expected);
         }
     }
 }

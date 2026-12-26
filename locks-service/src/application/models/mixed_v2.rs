@@ -273,8 +273,11 @@ impl MixedTaskSnapshotV1 {
     pub fn validate_progress_from(&self, current: &Self) -> Result<(), String> {
         current.validate()?;
         self.validate()?;
+        let paid_after_all =
+            current.root.is_out_of_time() && self.root == MixedRootState::Satisfied;
         if current.root != MixedRootState::Pending
             && (self.root != current.root || self.satisfied_by != current.satisfied_by)
+            && !paid_after_all
         {
             return Err("terminal mixed root cannot change".to_owned());
         }
@@ -436,6 +439,12 @@ impl MixedRootState {
             Self::Pending | Self::Satisfied => None,
             Self::Expired(reason) | Self::Failed(reason) => Some(reason),
         }
+    }
+
+    /// Whether only the passing of time ended the task.
+    pub fn is_out_of_time(self) -> bool {
+        self.terminal_reason()
+            .is_some_and(VerificationTerminalReason::is_time_limit)
     }
 }
 

@@ -4,12 +4,59 @@ use time::OffsetDateTime;
 use crate::application::graph0conf_reducer::reduce_graph_snapshot;
 use crate::application::models::{
     GraphDeadlineResult, GraphRootState, MixedRootState, MixedTaskSnapshotV1,
-    PaymentRequestStateV2, PaymentRootState, PaymentStateV2, VerificationTerminalReason,
+    PAYMENT_RECHECK_PERIOD, PaymentInvoiceState, PaymentProviderStatus, PaymentRequestStateV2,
+    PaymentRootState, PaymentStateV2, VerificationTerminalReason,
 };
 
+/// Evaluates what is stored about a purchase, without a new answer from the payment provider.
 pub fn reduce_mixed_snapshot(
     snapshot: &mut MixedTaskSnapshotV1,
     now: OffsetDateTime,
+) -> Result<(), String> {
+    reduce(snapshot, now, false)
+}
+
+/// Evaluates a purchase whose provider status was just received.
+///
+/// After the deadline the provider decides whether the payment was made in time. The task stays
+/// pending until it has, but no longer than payments are checked after the deadline. The graph
+/// condition keeps its deadline.
+pub fn reduce_mixed_answer(
+    snapshot: &mut MixedTaskSnapshotV1,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    reduce(snapshot, now, true)
+}
+
+/// Returns the satisfied snapshot of a task that ran out of time if `status` shows that it was paid
+/// by its deadline after all.
+pub fn recheck_mixed_snapshot(
+    ended: &MixedTaskSnapshotV1,
+    status: PaymentProviderStatus,
+    now: OffsetDateTime,
+) -> Result<Option<MixedTaskSnapshotV1>, String> {
+    if !ended.root.is_out_of_time() {
+        return Ok(None);
+    }
+    let mut snapshot = ended.clone();
+    snapshot.root = MixedRootState::Pending;
+    if snapshot.payment.invoice == PaymentInvoiceState::Pending {
+        // The provider created the invoice, but its response never arrived.
+        snapshot.apply_create_response(
+            status.invoice_created_at,
+            status.proposal_expires_at,
+            status.deadline,
+        )?;
+    }
+    snapshot.apply_payment_status(status)?;
+    reduce_mixed_answer(&mut snapshot, now)?;
+    Ok((snapshot.root == MixedRootState::Satisfied).then_some(snapshot))
+}
+
+fn reduce(
+    snapshot: &mut MixedTaskSnapshotV1,
+    now: OffsetDateTime,
+    just_received: bool,
 ) -> Result<(), String> {
     snapshot.validate()?;
     if snapshot.root != MixedRootState::Pending {
@@ -33,6 +80,9 @@ pub fn reduce_mixed_snapshot(
             | PaymentRequestStateV2::ProofSubmitted
             | PaymentRequestStateV2::ActiveRecurring
     );
+    let out_of_time = now >= snapshot.deadline_at
+        && !(status.is_undecided(just_received)
+            && now < snapshot.deadline_at + PAYMENT_RECHECK_PERIOD);
     let has_threshold = status.has_qualifying_evidence();
     let zero_conf_eligible = status.is_zero_conf_eligible();
 
@@ -69,7 +119,7 @@ pub fn reduce_mixed_snapshot(
     }
 
     if !eligible {
-        if now >= snapshot.deadline_at {
+        if out_of_time {
             snapshot.root = MixedRootState::Failed(
                 VerificationTerminalReason::VerificationUnavailableByDeadline,
             );
@@ -100,7 +150,7 @@ pub fn reduce_mixed_snapshot(
             (false, true) => vec![SatisfiedByV2::ZeroConfGraph],
             (false, false) => unreachable!(),
         };
-    } else if now >= snapshot.deadline_at {
+    } else if out_of_time {
         snapshot.root = if snapshot.payment.operational_failure_count > 0 {
             MixedRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline)
         } else {
