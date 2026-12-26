@@ -24,7 +24,7 @@ After that, terminal precedence is:
 
 First timely payment threshold and first true Graph observations are sticky audit evidence. Current provider status remains authoritative for payment eligibility. Payments made and Graph conditions met after the deadline are ignored.
 
-Tasks that ended with `proposal_expired`, `payment_deadline_expired`, `verification_unavailable_by_deadline`, or `graph_condition_not_observed_by_deadline` keep their public status, but Locks checks their payment until seven days and one hour after the deadline. If the provider then reports qualifying evidence from before the deadline, the task moves through `publishing_entitlement` to `completed`, exactly once. If the Graph condition was met by the deadline as well, `satisfied_by` names both.
+Tasks that ended with `proposal_expired`, `payment_deadline_expired`, `verification_unavailable_by_deadline`, or `graph_condition_not_observed_by_deadline` keep their public status, but Locks checks their payment until seven days and one hour after the deadline. If the provider then reports qualifying evidence from before the deadline, the task moves through `publishing_entitlement` to `completed`, exactly once. If the Graph condition was met by the deadline as well, `satisfied_by` names both, unless the payment has lost its current sample.
 
 ## Public API
 

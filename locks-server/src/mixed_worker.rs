@@ -1225,10 +1225,13 @@ mod tests {
 
     #[tokio::test]
     async fn purchase_that_ran_out_of_time_completes_when_its_payment_becomes_known() {
-        for known_after in [
-            time::Duration::minutes(4),
-            time::Duration::hours(1),
-            time::Duration::days(2),
+        use locks_core::verification::SatisfiedByV2::{Payment, ZeroConfGraph};
+
+        for (known_after, has_current_sample) in [
+            (time::Duration::minutes(4), true),
+            (time::Duration::hours(1), true),
+            (time::Duration::hours(1), false),
+            (time::Duration::days(2), true),
         ] {
             let purchase = Purchase::new(provider_status(PaymentRequestStateV2::Accepted)).await;
             purchase.run_at(NOW).await;
@@ -1251,19 +1254,20 @@ mod tests {
             assert_eq!(purchase.satisfied_by().await, None);
 
             let known_at = DEADLINE + known_after;
-            purchase.provider.set(payment(known_at, 1));
+            let mut paid = payment(known_at, 1);
+            // The graph condition was met by the deadline too.
+            let mut satisfied_by = vec![Payment, ZeroConfGraph];
+            if !has_current_sample {
+                paid.payment_state = PaymentStateV2::Undetected;
+                paid.current_sample = None;
+                satisfied_by.pop();
+            }
+            purchase.provider.set(paid);
             assert_eq!(
                 purchase.run_at(known_at).await,
                 VerificationTaskStatus::Completed
             );
-            // The graph condition was met by the deadline too, so clients expect both.
-            assert_eq!(
-                purchase.satisfied_by().await,
-                Some(vec![
-                    locks_core::verification::SatisfiedByV2::Payment,
-                    locks_core::verification::SatisfiedByV2::ZeroConfGraph,
-                ])
-            );
+            assert_eq!(purchase.satisfied_by().await, Some(satisfied_by));
             let evidence = serde_json::to_value(CreatorVerificationEvidenceHttpResponse::from(
                 purchase.stored_task().await,
             ))
