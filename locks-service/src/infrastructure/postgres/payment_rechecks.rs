@@ -641,9 +641,19 @@ mod tests {
         reason: VerificationTerminalReason,
         deadline_ago: Duration,
     ) -> VerificationTaskRecord {
+        ended_v1_purchase_with_window(pool, number, reason, deadline_ago, 24).await
+    }
+
+    async fn ended_v1_purchase_with_window(
+        pool: &PgPool,
+        number: u8,
+        reason: VerificationTerminalReason,
+        deadline_ago: Duration,
+        payment_in: u32,
+    ) -> VerificationTaskRecord {
         let repository = PostgresVerificationTaskRepository::new(pool.clone());
         let deadline = database_now(pool).await - deadline_ago;
-        let submitted_at = deadline - Duration::hours(24);
+        let submitted_at = deadline - Duration::hours(payment_in.into());
         let task = VerificationTaskRecord {
             task_id: new_task_id(),
             creator: creator(),
@@ -673,7 +683,7 @@ mod tests {
             bundle_id: task.submitted_proof_bundle.bundle_id.clone(),
             lock_resource: lock_resource(),
             reader: reader(),
-            payment_in: 24,
+            payment_in: payment_in.into(),
         };
         repository
             .insert_invoice_pending_task(task.clone(), intent)
@@ -856,12 +866,11 @@ mod tests {
         let pool = database.pool();
         let claimer = PostgresVerificationTaskClaimer::new(pool.clone());
         let reason = VerificationTerminalReason::ProposalExpired;
-        let ended = ended_v1_purchase(pool, 1, reason, Duration::days(-20)).await;
+        // The reader had 61 days to pay. The proposal expired after one day, 40 days ago.
+        let ended =
+            ended_v1_purchase_with_window(pool, 1, reason, Duration::days(-20), 61 * 24).await;
         sqlx::query(
-            "UPDATE verification_tasks
-             SET submitted_at = clock_timestamp() - interval '41 days',
-                 started_at = clock_timestamp() - interval '41 days',
-                 completed_at = clock_timestamp() - interval '40 days'
+            "UPDATE verification_tasks SET completed_at = submitted_at + interval '1 day'
              WHERE task_id = $1",
         )
         .bind(ended.task_id.as_uuid())

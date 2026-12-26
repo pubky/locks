@@ -611,7 +611,10 @@ mod tests {
     use async_trait::async_trait;
     use locks_core::ids::{BundleId, CreatorPubky, LockHash, LockId, PubkyLockResource, TaskId};
     use locks_core::lock_policy::PaymentPolicyV2;
-    use locks_core::verification::{SUBMITTED_PROOF_BUNDLE_V2_VERSION, SubmittedProofBundleV2};
+    use locks_core::verification::{
+        SUBMITTED_PROOF_BUNDLE_V2_VERSION, SubmittedProofBundleV2, VerifiedProofBundle,
+        VerifiedProofBundleV2,
+    };
     use locks_service::application::models::{
         BitcoinOutpointV2, FIRST_PAYMENT_RECHECK_DELAY, PAYMENT_RECHECK_PERIOD, PaymentAssetV2,
         PaymentInvoiceState, PaymentProviderStatus, PaymentRequestStateV2, PaymentSampleStatusV2,
@@ -1042,10 +1045,64 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct CountingEntitlements {
+        inner: InMemoryEntitlementRepository,
+        writes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EntitlementRepository for CountingEntitlements {
+        async fn insert_verified_proof_bundle(
+            &self,
+            payload: VerifiedProofBundle,
+        ) -> Result<(), ApplicationError> {
+            self.inner.insert_verified_proof_bundle(payload).await
+        }
+
+        async fn get_verified_proof_bundle(
+            &self,
+            creator: &CreatorPubky,
+            bundle_id: &BundleId,
+        ) -> Result<Option<VerifiedProofBundle>, ApplicationError> {
+            self.inner
+                .get_verified_proof_bundle(creator, bundle_id)
+                .await
+        }
+
+        async fn delete_verified_proof_bundle(
+            &self,
+            creator: &CreatorPubky,
+            bundle_id: &BundleId,
+        ) -> Result<(), ApplicationError> {
+            self.inner
+                .delete_verified_proof_bundle(creator, bundle_id)
+                .await
+        }
+
+        async fn insert_verified_proof_bundle_v2(
+            &self,
+            payload: VerifiedProofBundleV2,
+        ) -> Result<(), ApplicationError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.inner.insert_verified_proof_bundle_v2(payload).await
+        }
+
+        async fn get_verified_proof_bundle_v2(
+            &self,
+            creator: &CreatorPubky,
+            bundle_id: &BundleId,
+        ) -> Result<Option<VerifiedProofBundleV2>, ApplicationError> {
+            self.inner
+                .get_verified_proof_bundle_v2(creator, bundle_id)
+                .await
+        }
+    }
+
     struct Purchases {
         clock: Arc<MutableClock>,
         repository: Arc<InMemoryPaymentTaskRepository>,
-        entitlements: Arc<InMemoryEntitlementRepository>,
+        entitlements: Arc<CountingEntitlements>,
         provider: Arc<StatusProvider>,
         worker: PaymentVerificationWorker,
     }
@@ -1054,7 +1111,7 @@ mod tests {
         fn new(answer_at: AnswerAt) -> Self {
             let clock = Arc::new(MutableClock(Mutex::new(ACCEPTED)));
             let repository = repository_with_clock(clock.clone());
-            let entitlements = Arc::new(InMemoryEntitlementRepository::new());
+            let entitlements = Arc::new(CountingEntitlements::default());
             let provider = Arc::new(StatusProvider {
                 clock: clock.clone(),
                 answer_at,
@@ -1407,6 +1464,7 @@ mod tests {
             purchases.worker.run_once().await.unwrap(),
             PaymentWorkerTick::Idle
         );
+        assert_eq!(purchases.entitlements.writes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
