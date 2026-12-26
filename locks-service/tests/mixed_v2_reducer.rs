@@ -707,6 +707,35 @@ fn payment_made_by_the_deadline_completes_a_purchase_that_ran_out_of_time() {
 }
 
 #[test]
+fn payment_that_disappeared_at_the_deadline_still_counts_when_it_is_back() {
+    let paid = paid_at(DEADLINE);
+    let evidence = paid.first_threshold_satisfied.clone();
+    let now = DEADLINE + time::Duration::minutes(3);
+    for (request_state, evidence, expected) in [
+        (
+            PaymentRequestStateV2::ProposalExpired,
+            evidence,
+            MixedRootState::Expired(VerificationTerminalReason::ProposalExpired),
+        ),
+        (
+            PaymentRequestStateV2::Proposed,
+            None,
+            MixedRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline),
+        ),
+    ] {
+        let mut state = with_status(status(request_state, PaymentStateV2::Expired, evidence));
+        reduce_mixed_answer(&mut state, now).unwrap();
+        assert_eq!(state.root, expected);
+
+        let checked = recheck_mixed_snapshot(&state, paid.clone(), now)
+            .unwrap()
+            .expect("the payment is back");
+        assert_eq!(checked.root, MixedRootState::Satisfied);
+        checked.validate_progress_from(&state).unwrap();
+    }
+}
+
+#[test]
 fn declined_canceled_and_failed_purchases_stay_final() {
     for root in [
         MixedRootState::Expired(VerificationTerminalReason::PaymentRequestRejected),

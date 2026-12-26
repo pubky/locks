@@ -79,7 +79,9 @@ fn reduce(
             | PaymentRequestStateV2::ActiveRecurring
     );
 
-    snapshot.root = if has_qualifying_evidence {
+    // A payment that has disappeared again leaves its evidence. It can still come back.
+    let has_disappeared = status.request_state == PaymentRequestStateV2::ProposalExpired;
+    snapshot.root = if has_qualifying_evidence && !has_disappeared {
         if accepted_state {
             PaymentRootState::Satisfied
         } else {
@@ -106,7 +108,10 @@ fn reduce(
                 PaymentRootState::Failed(VerificationTerminalReason::VerificationConflict)
             }
             (PaymentRequestStateV2::RecoveryRequired, _)
-            | (PaymentRequestStateV2::Proposed, PaymentStateV2::Undetected)
+            | (
+                PaymentRequestStateV2::Proposed,
+                PaymentStateV2::Undetected | PaymentStateV2::Expired,
+            )
             | (
                 PaymentRequestStateV2::Accepted
                 | PaymentRequestStateV2::ProofSubmitted

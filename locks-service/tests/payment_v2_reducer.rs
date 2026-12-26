@@ -580,6 +580,35 @@ fn payment_is_found_although_the_invoice_response_was_lost() {
 }
 
 #[test]
+fn payment_that_disappeared_at_the_deadline_still_counts_when_it_is_back() {
+    let paid = paid_at(DEADLINE);
+    let evidence = paid.first_threshold_satisfied.clone();
+    let now = DEADLINE + time::Duration::minutes(3);
+    for (request_state, evidence, expected) in [
+        (
+            PaymentRequestStateV2::ProposalExpired,
+            evidence,
+            PaymentRootState::Expired(VerificationTerminalReason::ProposalExpired),
+        ),
+        (
+            PaymentRequestStateV2::Proposed,
+            None,
+            PaymentRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline),
+        ),
+    ] {
+        let mut state = with_status(status(request_state, PaymentStateV2::Expired, evidence));
+        reduce_payment_answer(&mut state, now).unwrap();
+        assert_eq!(state.root, expected);
+
+        let checked = recheck_payment_snapshot(&state, paid.clone(), now)
+            .unwrap()
+            .expect("the payment is back");
+        assert_eq!(checked.root, PaymentRootState::Satisfied);
+        checked.validate_progress_from(&state).unwrap();
+    }
+}
+
+#[test]
 fn only_a_task_that_ran_out_of_time_can_still_be_paid() {
     for root in [
         PaymentRootState::Expired(VerificationTerminalReason::PaymentRequestRejected),

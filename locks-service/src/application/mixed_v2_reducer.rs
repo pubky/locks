@@ -86,7 +86,9 @@ fn reduce(
     let has_threshold = status.has_qualifying_evidence();
     let zero_conf_eligible = status.is_zero_conf_eligible();
 
-    if has_threshold && !eligible {
+    // A payment that has disappeared again leaves its evidence. It can still come back.
+    let has_disappeared = status.request_state == PaymentRequestStateV2::ProposalExpired;
+    if has_threshold && !eligible && !has_disappeared {
         snapshot.root = MixedRootState::Failed(VerificationTerminalReason::InvalidVerifierResponse);
         snapshot.validate_progress_from(&current)?;
         return Ok(());
