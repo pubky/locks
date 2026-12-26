@@ -408,6 +408,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_tasks_that_ran_out_of_time_can_be_claimed_after_their_end() {
+        let database = TestDatabase::create().await;
+
+        for (status, reason, can_be_claimed) in [
+            ("expired", "proposal_expired", true),
+            ("expired", "payment_deadline_expired", true),
+            ("expired", "graph_condition_not_observed_by_deadline", true),
+            ("failed", "verification_unavailable_by_deadline", true),
+            ("expired", "payment_request_rejected", false),
+            ("expired", "payment_request_canceled", false),
+            ("expired", "content_lock_deleted", false),
+            ("failed", "invalid_verifier_response", false),
+            ("failed", "verification_conflict", false),
+        ] {
+            let task_id = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO verification_tasks (
+                    task_id, status, submitted_proof_bundle, submitted_at, creator, bundle_id,
+                    started_at, completed_at, terminal_reason
+                 ) VALUES ($1, $2, '{}'::jsonb, NOW(), $3, 'bundle', NOW(), NOW(), $4)",
+            )
+            .bind(task_id)
+            .bind(status)
+            .bind(format!("creator-{reason}"))
+            .bind(reason)
+            .execute(database.pool())
+            .await
+            .unwrap();
+            let claim = sqlx::query(
+                "UPDATE verification_tasks
+                 SET claimed_by = 'worker', claim_token = $2, claim_expires_at = NOW()
+                 WHERE task_id = $1",
+            )
+            .bind(task_id)
+            .bind(uuid::Uuid::new_v4())
+            .execute(database.pool())
+            .await;
+            assert_eq!(claim.is_ok(), can_be_claimed, "{status} {reason}");
+        }
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn invoice_admission_migration_marks_existing_accepted_tasks_ready() {
         let database = TestDatabase::create_unmigrated().await;
         let baseline = Migrator {
@@ -540,7 +584,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .unwrap();
-        assert_eq!(upgraded_versions, (1..=34).collect::<Vec<_>>());
+        assert_eq!(upgraded_versions, (1..=35).collect::<Vec<_>>());
 
         database.cleanup().await;
     }
@@ -581,7 +625,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             after.iter().map(|row| row.0).collect::<Vec<_>>(),
-            (1..=34).collect::<Vec<_>>()
+            (1..=35).collect::<Vec<_>>()
         );
         assert_eq!(
             &after[..26],
@@ -826,7 +870,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .unwrap();
-        assert_eq!(applied_versions, (1..=34).collect::<Vec<_>>());
+        assert_eq!(applied_versions, (1..=35).collect::<Vec<_>>());
 
         let mut connection = database.pool().acquire().await.unwrap();
         sqlx::query(
@@ -1080,7 +1124,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .unwrap();
-        assert_eq!(applied_after, (1..=34).collect::<Vec<_>>());
+        assert_eq!(applied_after, (1..=35).collect::<Vec<_>>());
 
         let pending_after: (Vec<u8>, String, Option<String>, i64, String) = sqlx::query_as(
             "SELECT convert_to(evaluator_snapshot::text, 'UTF8'), status, terminal_reason,

@@ -4,7 +4,10 @@ use locks_core::verification::{
 use time::{Duration, OffsetDateTime};
 
 use crate::application::errors::ApplicationError;
-use crate::application::models::{EvaluatorTaskIdentityV1, VerificationTaskStatus};
+use crate::application::models::{
+    EvaluatorTaskIdentityV1, FIRST_PAYMENT_RECHECK_DELAY, PAYMENT_RECHECK_PERIOD,
+    VerificationTaskStatus,
+};
 
 /// Closed released evaluator modes. Mixed mode is introduced only by its own migration card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +91,33 @@ impl EvaluatorTaskKernel {
             || (task_status == VerificationTaskStatus::PublishingEntitlement && root_satisfied))
             && next_attempt_at.is_none_or(|due_at| due_at <= now)
             && claim_expires_at.is_none_or(|expires_at| expires_at <= now)
+    }
+
+    /// Whether the next payment check of a task that ran out of time at `ended_at` is due.
+    pub fn payment_recheck_is_due(
+        ended_at: OffsetDateTime,
+        deadline: OffsetDateTime,
+        next_attempt_at: Option<OffsetDateTime>,
+        claim_expires_at: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> bool {
+        now < deadline + PAYMENT_RECHECK_PERIOD
+            && next_attempt_at.unwrap_or(ended_at + FIRST_PAYMENT_RECHECK_DELAY) <= now
+            && claim_expires_at.is_none_or(|expires_at| expires_at <= now)
+    }
+
+    /// Latest time for the next attempt of a payment task, or `None` if it has ended for good.
+    pub fn payment_retry_limit(
+        root_pending: bool,
+        root_out_of_time: bool,
+        deadline: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        if root_pending && now < deadline {
+            Some(deadline)
+        } else {
+            (root_pending || root_out_of_time).then_some(deadline + PAYMENT_RECHECK_PERIOD)
+        }
     }
 
     pub fn retry_due(

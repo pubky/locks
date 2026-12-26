@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use locks_core::ids::TaskId;
+use locks_core::ids::{CreatorPubky, LockId, TaskId};
 use tokio::sync::RwLock;
 
 use crate::application::errors::ApplicationError;
 use crate::application::models::{
     ClaimedVerificationTask, InvoiceAdmissionPhase, VerificationTaskRecord, VerificationTaskStatus,
 };
-use crate::application::ports::{VerificationTaskClaimer, VerificationTaskRepository};
+use crate::application::ports::{
+    EvaluatorTaskKernel, VerificationTaskClaimer, VerificationTaskRepository,
+};
 use crate::infrastructure::memory::verification_task_deletion_fence::InMemoryVerificationTaskDeletionFence;
 
 /// In-memory verification task claimer used to model worker lease semantics.
@@ -195,13 +197,24 @@ impl VerificationTaskClaimer for InMemoryVerificationTaskClaimer {
         claim_expires_at: time::OffsetDateTime,
     ) -> Result<Option<ClaimedVerificationTask>, ApplicationError> {
         let fence = self.verification_task_fence.records.read().await;
+        let deleted_locks = self.verification_task_fence.deletion_cutoffs.read().await;
         let mut records = self.records.write().await;
-        let Some(index) = records.iter().position(|record| {
-            record.is_claimable_at(now)
-                && fence
-                    .get(&record.task.task_id)
-                    .is_none_or(|record| record.deletion_job_id.is_none())
-        }) else {
+        let not_in_deletion = |record: &ClaimableVerificationTask| {
+            fence
+                .get(&record.task.task_id)
+                .is_none_or(|record| record.deletion_job_id.is_none())
+        };
+        let Some(index) = records
+            .iter()
+            .position(|record| record.is_claimable_at(now) && not_in_deletion(record))
+            .or_else(|| {
+                records.iter().position(|record| {
+                    record.payment_recheck_is_due_at(now)
+                        && not_in_deletion(record)
+                        && !deleted_locks.contains(&record.lock_key())
+                })
+            })
+        else {
             return Ok(None);
         };
 
@@ -242,7 +255,8 @@ impl VerificationTaskClaimer for InMemoryVerificationTaskClaimer {
         let mut records = self.records.write().await;
         let Some(record) = records.iter_mut().find(|record| {
             record.task.task_id == *task_id
-                && record.task.status == VerificationTaskStatus::InProgress
+                && (record.task.status == VerificationTaskStatus::InProgress
+                    || record.task.is_out_of_time())
                 && record.claimed_by.as_deref() == Some(worker_id)
                 && record.claim_token.as_ref() == Some(claim_token)
                 && record
@@ -255,15 +269,17 @@ impl VerificationTaskClaimer for InMemoryVerificationTaskClaimer {
             return Ok(None);
         };
 
-        let pending = record
-            .task
-            .transition_to(VerificationTaskStatus::Pending, now, None)?;
-        if let Some(task_repository) = &self.task_repository {
-            task_repository
-                .update_verification_task(pending.clone())
-                .await?;
+        if !record.task.is_out_of_time() {
+            let pending = record
+                .task
+                .transition_to(VerificationTaskStatus::Pending, now, None)?;
+            if let Some(task_repository) = &self.task_repository {
+                task_repository
+                    .update_verification_task(pending.clone())
+                    .await?;
+            }
+            record.task = pending;
         }
-        record.task = pending;
         record.claimed_by = None;
         record.claim_token = None;
         record.claim_expires_at = None;
@@ -298,10 +314,14 @@ impl VerificationTaskClaimer for InMemoryVerificationTaskClaimer {
             VerificationTaskStatus::Pending | VerificationTaskStatus::InProgress => unreachable!(),
         };
         let mut fence = self.verification_task_fence.records.write().await;
+        let deleted_locks = self.verification_task_fence.deletion_cutoffs.read().await;
         let mut records = self.records.write().await;
         let Some(record) = records.iter_mut().find(|record| {
             record.task.task_id == task.task_id
-                && record.task.status == expected_status
+                && (record.task.status == expected_status
+                    || (task.status == VerificationTaskStatus::PublishingEntitlement
+                        && record.task.is_out_of_time()
+                        && !deleted_locks.contains(&record.lock_key())))
                 && record.claimed_by.as_deref() == Some(worker_id)
                 && record.claim_token.as_ref() == Some(claim_token)
                 && record
@@ -355,6 +375,29 @@ impl ClaimableVerificationTask {
             | VerificationTaskStatus::Expired => false,
         }
     }
+
+    fn lock_key(&self) -> (CreatorPubky, LockId) {
+        let lock_id = self
+            .task
+            .submitted_proof_bundle
+            .pubky_lock_resource
+            .lock_id();
+        (self.task.creator.clone(), lock_id.clone())
+    }
+
+    /// The record holds no payment deadline, so the time at which the task ended stands in for it.
+    fn payment_recheck_is_due_at(&self, now: time::OffsetDateTime) -> bool {
+        self.task.is_out_of_time()
+            && self.task.completed_at.is_some_and(|ended_at| {
+                EvaluatorTaskKernel::payment_recheck_is_due(
+                    ended_at,
+                    ended_at,
+                    self.next_attempt_at,
+                    self.claim_expires_at,
+                    now,
+                )
+            })
+    }
 }
 
 #[cfg(test)]
@@ -371,7 +414,7 @@ mod tests {
         VERIFIED_PROOF_BUNDLE_VERSION, VerificationResult, VerifiedProofBundle,
     };
 
-    use super::InMemoryVerificationTaskClaimer;
+    use super::{InMemoryVerificationTaskClaimer, InMemoryVerificationTaskDeletionFence};
     use crate::application::models::{
         VerificationTaskRecord, VerificationTaskStatus, VerificationTerminalReason,
     };
@@ -417,6 +460,68 @@ mod tests {
         assert_eq!(
             claimer
                 .claim_next_verification_task("worker-b", NOW, CLAIM_EXPIRES_AT)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_task_of_a_force_deleted_lock_is_not_checked_again() {
+        let ended_at = NOW - time::Duration::minutes(5);
+        let expired = task(
+            "018fc6ec-2f3d-4f7e-8b7d-6f5c4b3a2d10",
+            VerificationTaskStatus::Pending,
+        )
+        .transition_to(VerificationTaskStatus::InProgress, ended_at, None)
+        .unwrap()
+        .expire(VerificationTerminalReason::ProposalExpired, ended_at)
+        .unwrap();
+        let fence = Arc::new(InMemoryVerificationTaskDeletionFence::new());
+        let claimer = InMemoryVerificationTaskClaimer::with_verification_task_fence(
+            vec![expired.clone()],
+            fence.clone(),
+        );
+        let claim = claimer
+            .claim_next_verification_task("worker-a", NOW, CLAIM_EXPIRES_AT)
+            .await
+            .unwrap()
+            .expect("the Lock still exists");
+        assert_eq!(claim.task, expired);
+
+        let lock_id = expired
+            .submitted_proof_bundle
+            .pubky_lock_resource
+            .lock_id()
+            .clone();
+        fence
+            .deletion_cutoffs
+            .write()
+            .await
+            .insert((expired.creator.clone(), lock_id));
+
+        let publishing = expired
+            .begin_entitlement_publication(entitlement_for(&expired))
+            .unwrap();
+        assert_eq!(
+            claimer
+                .persist_claimed_verification_task_transition(
+                    publishing,
+                    "worker-a",
+                    &claim.claim_token,
+                    NOW,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            claimer
+                .claim_next_verification_task(
+                    "worker-b",
+                    CLAIM_EXPIRES_AT,
+                    CLAIM_EXPIRES_AT + time::Duration::minutes(5),
+                )
                 .await
                 .unwrap(),
             None

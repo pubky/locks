@@ -6,6 +6,7 @@ use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use crate::application::errors::ApplicationError;
 use crate::application::ports::{EvaluatorMode, EvaluatorTaskKernel};
 
+use super::payment_rechecks::payment_recheck_is_due;
 use super::proof_admission::lock_proof_admission;
 
 #[derive(Debug, Clone, FromRow)]
@@ -60,6 +61,20 @@ fn terminal_root_values(mode: EvaluatorMode) -> &'static str {
     }
 }
 
+/// Statuses under which a claimed task has no result yet, or ran out of time and is looked at again.
+const CLAIMED_STATUS: &str = "status IN ('in_progress', 'expired', 'failed')";
+
+/// The claim condition for tasks that ran out of time. A graph-only task has no payment to look for.
+fn or_payment_recheck_is_due(mode: EvaluatorMode) -> String {
+    match mode {
+        EvaluatorMode::Graph => String::new(),
+        EvaluatorMode::Payment | EvaluatorMode::Mixed => format!(
+            "OR {}",
+            payment_recheck_is_due("(evaluator_snapshot->>'deadline_at')::timestamptz")
+        ),
+    }
+}
+
 pub(super) async fn claim_next(
     pool: &PgPool,
     mode: EvaluatorMode,
@@ -85,17 +100,20 @@ pub(super) async fn claim_next(
                 OR (evaluator_snapshot->'root'->>'status' IN ({terminal_roots})
                     AND status = 'in_progress'
                     AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp()))
+                {or_recheck_is_due}
               )
               AND NOT EXISTS (
                 SELECT 1 FROM content_lock_deletion_task_snapshot snapshot
                 WHERE snapshot.verification_task_id = verification_tasks.task_id
               )
-            ORDER BY submitted_at, task_id
+            ORDER BY status IN ('expired', 'failed'), submitted_at, task_id
             FOR UPDATE SKIP LOCKED
             LIMIT 1
          )
          UPDATE verification_tasks task
-         SET status = CASE WHEN task.status = 'publishing_entitlement' THEN task.status ELSE 'in_progress' END,
+         SET status = CASE
+               WHEN task.status IN ('publishing_entitlement', 'expired', 'failed') THEN task.status
+               ELSE 'in_progress' END,
              claimed_by = $1, claim_token = $2,
              claim_expires_at = clock_timestamp() + ($3 - $4),
              started_at = COALESCE(started_at, clock_timestamp()), next_attempt_at = NULL,
@@ -106,6 +124,7 @@ pub(super) async fn claim_next(
         mode = mode.as_storage_value(),
         force_fence = force_receipt_fence(mode),
         terminal_roots = terminal_root_values(mode),
+        or_recheck_is_due = or_payment_recheck_is_due(mode),
         columns = CLAIMED_EVALUATOR_TASK_COLUMNS,
     );
     let row = sqlx::query_as::<_, EvaluatorTaskRow>(&sql)
@@ -195,7 +214,7 @@ async fn lock_claimed_task(
     let sql = format!(
         "SELECT {columns} FROM verification_tasks
          WHERE task_id = $1::uuid AND evaluator_mode = '{mode}'
-           AND status = 'in_progress'
+           AND {CLAIMED_STATUS}
            AND claimed_by = $2 AND claim_token = $3
            AND claim_expires_at > clock_timestamp()
            AND evaluator_revision = $4
@@ -268,6 +287,11 @@ where
         .await
         .map_err(storage_error)?;
     let (snapshot, transition) = prepare(&current, database_now)?;
+    if current.status != "in_progress" && transition.status != "publishing_entitlement" {
+        // A task that ran out of time stays as it ended unless it turns out to be paid.
+        transaction.rollback().await.map_err(storage_error)?;
+        return Ok(None);
+    }
     let sql = format!(
         "UPDATE verification_tasks
          SET evaluator_snapshot = $5,
@@ -281,7 +305,7 @@ where
              claim_expires_at = CASE WHEN $9 THEN claim_expires_at ELSE NULL END,
              next_attempt_at = NULL, updated_at = $4
          WHERE task_id = $1::uuid AND evaluator_mode = '{mode}'
-           AND status = 'in_progress'
+           AND {CLAIMED_STATUS}
            AND claimed_by = $2 AND claim_token = $3
            AND claim_expires_at > clock_timestamp()
            AND evaluator_revision = $12
@@ -347,17 +371,18 @@ where
         .fetch_one(&mut *transaction)
         .await
         .map_err(storage_error)?;
-    let (snapshot, deadline) = prepare(&current, database_now)?;
-    let due = EvaluatorTaskKernel::retry_due(caller_now, requested_due, database_now, deadline)?;
+    let (snapshot, limit) = prepare(&current, database_now)?;
+    let due = EvaluatorTaskKernel::retry_due(caller_now, requested_due, database_now, limit)?;
     let sql = format!(
         "UPDATE verification_tasks
          SET evaluator_snapshot = $5,
              evaluator_revision = evaluator_revision + 1,
-             status = 'pending', started_at = NULL,
+             status = CASE WHEN status = 'in_progress' THEN 'pending' ELSE status END,
+             started_at = CASE WHEN status = 'in_progress' THEN NULL ELSE started_at END,
              claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL,
              next_attempt_at = $6, updated_at = $4
          WHERE task_id = $1::uuid AND evaluator_mode = '{mode}'
-           AND status = 'in_progress'
+           AND {CLAIMED_STATUS}
            AND claimed_by = $2 AND claim_token = $3
            AND claim_expires_at > clock_timestamp()
            AND evaluator_revision = $7

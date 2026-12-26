@@ -349,15 +349,15 @@ impl PaymentTaskClaimer for InMemoryPaymentTaskRepository {
             .as_v1()
             .validate_progress_from(current.snapshot.as_v1())
             .map_err(invalid_state)?;
-        if snapshot.as_v1().root != PaymentRootState::Pending {
-            return Err(invalid_state("payment retry requires pending root"));
-        }
-        let due = EvaluatorTaskKernel::retry_due(
-            caller_now,
-            requested_next,
-            now,
+        let root = snapshot.as_v1().root;
+        let limit = EvaluatorTaskKernel::payment_retry_limit(
+            root == PaymentRootState::Pending,
+            root.is_out_of_time(),
             snapshot.as_v1().deadline_at,
-        )?;
+            now,
+        )
+        .ok_or_else(|| invalid_state("payment retry requires an open or timed out root"))?;
+        let due = EvaluatorTaskKernel::retry_due(caller_now, requested_next, now, limit)?;
         let updated = retry_claimed(
             &mut records,
             task_id,
@@ -373,15 +373,15 @@ impl PaymentTaskClaimer for InMemoryPaymentTaskRepository {
                     .is_some_and(|record| record.deletion_job_id.is_some())
             },
         )?;
-        if updated.is_some() {
+        if let Some(updated) = &updated {
             if let Some(record) = fence.get_mut(task_id) {
-                record.status = VerificationTaskStatus::Pending;
+                record.status = updated.status;
             }
             self.deletion_fence
                 .current_statuses
                 .write()
                 .await
-                .insert(*task_id, VerificationTaskStatus::Pending);
+                .insert(*task_id, updated.status);
         }
         Ok(updated)
     }

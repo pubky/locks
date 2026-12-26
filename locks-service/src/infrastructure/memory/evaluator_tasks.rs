@@ -20,6 +20,10 @@ pub(crate) trait MemoryEvaluatorTask: Clone {
     fn set_status(&mut self, status: VerificationTaskStatus);
     fn root_pending(&self) -> bool;
     fn root_satisfied(&self) -> bool;
+    /// When a task ran out of time and its deadline, if it may still turn out to be paid by then.
+    fn out_of_time(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
+        None
+    }
     fn set_snapshot(&mut self, snapshot: Self::Snapshot);
     fn set_publication(
         &mut self,
@@ -105,6 +109,14 @@ impl MemoryEvaluatorTask for PaymentTaskRecord {
     fn root_satisfied(&self) -> bool {
         self.snapshot.as_v1().root == crate::application::models::PaymentRootState::Satisfied
     }
+    fn out_of_time(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
+        let snapshot = self.snapshot.as_v1();
+        let ended_at = self.completed_at?;
+        snapshot
+            .root
+            .is_out_of_time()
+            .then_some((ended_at, snapshot.deadline_at))
+    }
     fn set_snapshot(&mut self, snapshot: Self::Snapshot) {
         self.snapshot = snapshot;
     }
@@ -153,6 +165,13 @@ impl MemoryEvaluatorTask for MixedTaskRecord {
     }
     fn root_satisfied(&self) -> bool {
         self.snapshot.as_v1().root == crate::application::models::MixedRootState::Satisfied
+    }
+    fn out_of_time(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
+        // A deletion changes only the record's reason, not the snapshot's root.
+        let ended_at = self.completed_at?;
+        self.terminal_reason?
+            .is_time_limit()
+            .then_some((ended_at, self.snapshot.as_v1().deadline_at))
     }
     fn set_snapshot(&mut self, snapshot: Self::Snapshot) {
         self.snapshot = snapshot;
@@ -220,7 +239,7 @@ where
     T: MemoryEvaluatorTask,
     F: Fn(TaskId) -> bool,
 {
-    let stored = records.iter_mut().find(|stored| {
+    let is_open = |stored: &StoredEvaluatorTask<T>| {
         !deletion_fenced(stored.task.task_id())
             && EvaluatorTaskKernel::claim_is_available(
                 stored.task.status(),
@@ -230,8 +249,31 @@ where
                 stored.claim_expires_at,
                 now,
             )
-    })?;
-    if stored.task.status() != VerificationTaskStatus::PublishingEntitlement {
+    };
+    let recheck_is_due = |stored: &StoredEvaluatorTask<T>| {
+        !deletion_fenced(stored.task.task_id())
+            && stored
+                .task
+                .out_of_time()
+                .is_some_and(|(ended_at, deadline)| {
+                    EvaluatorTaskKernel::payment_recheck_is_due(
+                        ended_at,
+                        deadline,
+                        stored.next_attempt_at,
+                        stored.claim_expires_at,
+                        now,
+                    )
+                })
+    };
+    let index = records
+        .iter()
+        .position(is_open)
+        .or_else(|| records.iter().position(recheck_is_due))?;
+    let stored = &mut records[index];
+    if matches!(
+        stored.task.status(),
+        VerificationTaskStatus::Pending | VerificationTaskStatus::InProgress
+    ) {
         stored.task.set_status(VerificationTaskStatus::InProgress);
     }
     stored.claimed_by = Some(worker_id.to_owned());
@@ -298,7 +340,9 @@ where
         return Ok(None);
     };
     let stored = &mut records[index];
-    if stored.task.status() != VerificationTaskStatus::InProgress {
+    let paid_after_all = stored.task.out_of_time().is_some()
+        && transition.status == VerificationTaskStatus::PublishingEntitlement;
+    if stored.task.status() != VerificationTaskStatus::InProgress && !paid_after_all {
         return Ok(None);
     }
     stored.task.set_snapshot(snapshot);
@@ -345,14 +389,17 @@ where
         return Ok(None);
     };
     let stored = &mut records[index];
-    if stored.task.status() != VerificationTaskStatus::InProgress {
+    let out_of_time = stored.task.out_of_time().is_some();
+    if stored.task.status() != VerificationTaskStatus::InProgress && !out_of_time {
         return Ok(None);
     }
     stored.task.set_snapshot(snapshot);
     stored
         .task
         .set_revision(EvaluatorTaskKernel::next_revision(expected_revision)?);
-    stored.task.set_status(VerificationTaskStatus::Pending);
+    if !out_of_time {
+        stored.task.set_status(VerificationTaskStatus::Pending);
+    }
     clear_claim(stored);
     stored.next_attempt_at = Some(due);
     Ok(Some(stored.task.clone()))
