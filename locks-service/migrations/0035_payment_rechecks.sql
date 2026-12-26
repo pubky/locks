@@ -112,9 +112,19 @@ ALTER TABLE verification_tasks
     );
 
 CREATE INDEX verification_tasks_payment_recheck_idx
-    ON verification_tasks (completed_at)
+    ON verification_tasks (payment_deadline)
     WHERE status IN ('expired', 'failed')
       AND terminal_reason IN (
           'proposal_expired', 'payment_deadline_expired',
           'graph_condition_not_observed_by_deadline', 'verification_unavailable_by_deadline'
-      );
+      )
+      AND evaluator_mode IS NULL;
+
+CREATE INDEX verification_tasks_evaluator_payment_recheck_idx
+    ON verification_tasks (evaluator_mode, completed_at)
+    WHERE status IN ('expired', 'failed')
+      AND terminal_reason IN (
+          'proposal_expired', 'payment_deadline_expired',
+          'graph_condition_not_observed_by_deadline', 'verification_unavailable_by_deadline'
+      )
+      AND evaluator_mode IS NOT NULL;

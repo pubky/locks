@@ -30,6 +30,7 @@ impl Default for InMemoryVerificationTaskClaimer {
 struct ClaimableVerificationTask {
     task: VerificationTaskRecord,
     invoice_admission_phase: InvoiceAdmissionPhase,
+    payment_deadline: Option<time::OffsetDateTime>,
     claimed_by: Option<String>,
     claim_token: Option<uuid::Uuid>,
     claim_expires_at: Option<time::OffsetDateTime>,
@@ -56,6 +57,7 @@ impl InMemoryVerificationTaskClaimer {
                     .map(|task| ClaimableVerificationTask {
                         task,
                         invoice_admission_phase: InvoiceAdmissionPhase::Ready,
+                        payment_deadline: None,
                         claimed_by: None,
                         claim_token: None,
                         claim_expires_at: None,
@@ -106,6 +108,7 @@ impl InMemoryVerificationTaskClaimer {
                     .map(|task| ClaimableVerificationTask {
                         task,
                         invoice_admission_phase: InvoiceAdmissionPhase::InvoicePending,
+                        payment_deadline: None,
                         claimed_by: None,
                         claim_token: None,
                         claim_expires_at: None,
@@ -130,6 +133,7 @@ impl InMemoryVerificationTaskClaimer {
                         |(task, claimed_by, claim_expires_at)| ClaimableVerificationTask {
                             task,
                             invoice_admission_phase: InvoiceAdmissionPhase::Ready,
+                            payment_deadline: None,
                             claimed_by: Some(claimed_by),
                             claim_token: Some(uuid::Uuid::new_v4()),
                             claim_expires_at: Some(claim_expires_at),
@@ -159,6 +163,7 @@ impl InMemoryVerificationTaskClaimer {
         records.push(ClaimableVerificationTask {
             task,
             invoice_admission_phase,
+            payment_deadline: None,
             claimed_by: None,
             claim_token: None,
             claim_expires_at: None,
@@ -167,7 +172,11 @@ impl InMemoryVerificationTaskClaimer {
     }
 
     /// Releases an admitted invoice task into the verification worker queue.
-    pub async fn mark_invoice_admission_ready(&self, task_id: &TaskId) {
+    pub async fn mark_invoice_admission_ready(
+        &self,
+        task_id: &TaskId,
+        payment_deadline: time::OffsetDateTime,
+    ) {
         if let Some(record) = self
             .records
             .write()
@@ -176,6 +185,7 @@ impl InMemoryVerificationTaskClaimer {
             .find(|record| record.task.task_id == *task_id)
         {
             record.invoice_admission_phase = InvoiceAdmissionPhase::Ready;
+            record.payment_deadline = Some(payment_deadline);
         }
     }
 
@@ -385,13 +395,13 @@ impl ClaimableVerificationTask {
         (self.task.creator.clone(), lock_id.clone())
     }
 
-    /// The record holds no payment deadline, so the time at which the task ended stands in for it.
+    /// For a task that was added without an invoice, the time at which it ended is its deadline.
     fn payment_recheck_is_due_at(&self, now: time::OffsetDateTime) -> bool {
         self.task.is_out_of_time()
             && self.task.completed_at.is_some_and(|ended_at| {
                 EvaluatorTaskKernel::payment_recheck_is_due(
                     ended_at,
-                    ended_at,
+                    self.payment_deadline.unwrap_or(ended_at),
                     self.next_attempt_at,
                     self.claim_expires_at,
                     now,
@@ -416,7 +426,8 @@ mod tests {
 
     use super::{InMemoryVerificationTaskClaimer, InMemoryVerificationTaskDeletionFence};
     use crate::application::models::{
-        VerificationTaskRecord, VerificationTaskStatus, VerificationTerminalReason,
+        PAYMENT_RECHECK_PERIOD, VerificationTaskRecord, VerificationTaskStatus,
+        VerificationTerminalReason,
     };
     use crate::application::ports::{VerificationTaskClaimer, VerificationTaskRepository};
     use crate::infrastructure::memory::verification_tasks::InMemoryVerificationTaskRepository;
@@ -526,6 +537,51 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn expired_task_is_checked_again_until_seven_days_after_its_payment_deadline() {
+        let payment_deadline = NOW + time::Duration::days(60);
+        let claimer = InMemoryVerificationTaskClaimer::with_invoice_pending_tasks(vec![task(
+            "018fc6ec-2f3d-4f7e-8b7d-6f5c4b3a2d10",
+            VerificationTaskStatus::Pending,
+        )]);
+        let task_id = TaskId::from_str("018fc6ec-2f3d-4f7e-8b7d-6f5c4b3a2d10").unwrap();
+        claimer
+            .mark_invoice_admission_ready(&task_id, payment_deadline)
+            .await;
+        let claim = claimer
+            .claim_next_verification_task("worker-a", NOW, CLAIM_EXPIRES_AT)
+            .await
+            .unwrap()
+            .unwrap();
+        let expired = claim
+            .task
+            .expire(VerificationTerminalReason::ProposalExpired, NOW)
+            .unwrap();
+        claimer
+            .persist_claimed_verification_task_transition(
+                expired.clone(),
+                "worker-a",
+                &claim.claim_token,
+                NOW,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let end = payment_deadline + PAYMENT_RECHECK_PERIOD;
+        for (now, expected) in [
+            (end, None),
+            (end - time::Duration::seconds(1), Some(expired)),
+        ] {
+            let claimed = claimer
+                .claim_next_verification_task("worker-a", now, now + time::Duration::minutes(5))
+                .await
+                .unwrap()
+                .map(|claim| claim.task);
+            assert_eq!(claimed, expected);
+        }
     }
 
     #[tokio::test]

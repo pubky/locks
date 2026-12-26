@@ -4,8 +4,8 @@ use crate::application::models::{FIRST_PAYMENT_RECHECK_DELAY, PAYMENT_RECHECK_PE
 
 /// SQL condition for a task that only time ended and whose next payment check is due.
 ///
-/// `deadline` is the SQL expression of its payment deadline. A task can end before its deadline, so
-/// the limit on `completed_at` is a wide one. It only keeps the older tasks from being read.
+/// `deadline` is the SQL expression of its payment deadline. The time of the statement is used
+/// because an index can only be searched for a value that stays the same.
 pub(super) fn payment_recheck_is_due(deadline: &str) -> String {
     format!(
         "(status IN ('expired', 'failed')
@@ -13,11 +13,10 @@ pub(super) fn payment_recheck_is_due(deadline: &str) -> String {
               'proposal_expired', 'payment_deadline_expired',
               'graph_condition_not_observed_by_deadline', 'verification_unavailable_by_deadline'
           )
-          AND completed_at > clock_timestamp() - interval '30 days'
-          AND {deadline} > clock_timestamp() - interval '{period} seconds'
+          AND {deadline} > statement_timestamp() - interval '{period} seconds'
           AND COALESCE(next_attempt_at, completed_at + interval '{first_delay} seconds')
-              <= clock_timestamp()
-          AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp()))",
+              <= statement_timestamp()
+          AND (claim_expires_at IS NULL OR claim_expires_at <= statement_timestamp()))",
         period = PAYMENT_RECHECK_PERIOD.whole_seconds(),
         first_delay = FIRST_PAYMENT_RECHECK_DELAY.whole_seconds(),
     )
@@ -71,15 +70,19 @@ mod tests {
             },
             payment_v2_reducer::recheck_payment_snapshot,
             ports::{
-                AdmitPaymentTask, ContentLockDeletionRepository, InvoiceAdmissionRepository,
-                MixedTaskClaimer, MixedTaskRepository, PaymentTaskClaimer, PaymentTaskRepository,
-                VerificationTaskClaimer, VerificationTaskRepository,
+                AdmitPaymentTask, ContentLockDeletionRepository, EntitlementRepository,
+                InvoiceAdmissionRepository, MixedTaskClaimer, MixedTaskRepository,
+                PaymentTaskClaimer, PaymentTaskRepository, VerificationTaskClaimer,
+                VerificationTaskRepository,
             },
         },
-        infrastructure::postgres::{
-            PostgresContentLockDeletionRepository, PostgresMixedTaskRepository,
-            PostgresPaymentTaskRepository, PostgresVerificationTaskClaimer,
-            PostgresVerificationTaskRepository, testing::TestDatabase,
+        infrastructure::{
+            memory::entitlements::InMemoryEntitlementRepository,
+            postgres::{
+                PostgresContentLockDeletionRepository, PostgresMixedTaskRepository,
+                PostgresPaymentTaskRepository, PostgresVerificationTaskClaimer,
+                PostgresVerificationTaskRepository, testing::TestDatabase,
+            },
         },
     };
 
@@ -410,19 +413,43 @@ mod tests {
         );
         assert_eq!(persist_paid(&repository, "worker", &restarted).await, None);
 
+        // The worker stops once more, after it has written the entitlement.
+        let entitlements = InMemoryEntitlementRepository::new();
+        let entitlement = publishing.entitlement_to_publish.unwrap();
+        entitlements
+            .insert_verified_proof_bundle_v2(entitlement.clone())
+            .await
+            .unwrap();
+        expire_claim(database.pool(), &ended.task_id).await;
+        let last = claim_payment(&repository, "worker").await.unwrap();
+        assert_eq!(
+            last.task.status,
+            VerificationTaskStatus::PublishingEntitlement
+        );
+        entitlements
+            .insert_verified_proof_bundle_v2(last.task.entitlement_to_publish.unwrap())
+            .await
+            .unwrap();
         let completed = repository
             .complete_claimed_payment_publication(
                 &ended.task_id,
                 "worker",
-                &restarted.claim_token,
+                &last.claim_token,
                 OffsetDateTime::now_utc(),
-                publishing.evaluator_revision,
-                publishing.entitlement_publication_token.unwrap(),
+                last.task.evaluator_revision,
+                last.task.entitlement_publication_token.unwrap(),
             )
             .await
             .unwrap()
             .unwrap();
         assert_eq!(completed.status, VerificationTaskStatus::Completed);
+        assert_eq!(
+            entitlements
+                .get_verified_proof_bundle_v2(&entitlement.creator, &entitlement.bundle_id)
+                .await
+                .unwrap(),
+            Some(entitlement)
+        );
         assert_eq!(claim_payment(&repository, "worker").await, None);
 
         database.cleanup().await;
@@ -819,6 +846,35 @@ mod tests {
                 .unwrap(),
             None
         );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn v1_purchase_that_ended_long_before_its_deadline_is_still_checked() {
+        let database = TestDatabase::create().await;
+        let pool = database.pool();
+        let claimer = PostgresVerificationTaskClaimer::new(pool.clone());
+        let reason = VerificationTerminalReason::ProposalExpired;
+        let ended = ended_v1_purchase(pool, 1, reason, Duration::days(-20)).await;
+        sqlx::query(
+            "UPDATE verification_tasks
+             SET submitted_at = clock_timestamp() - interval '41 days',
+                 started_at = clock_timestamp() - interval '41 days',
+                 completed_at = clock_timestamp() - interval '40 days'
+             WHERE task_id = $1",
+        )
+        .bind(ended.task_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let claim = claimer
+            .claim_next_verification_task("worker", now, now + CLAIM_TIME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.task.task_id, ended.task_id);
 
         database.cleanup().await;
     }

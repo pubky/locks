@@ -65,11 +65,14 @@ fn terminal_root_values(mode: EvaluatorMode) -> &'static str {
 const CLAIMED_STATUS: &str = "status IN ('in_progress', 'expired', 'failed')";
 
 /// The claim condition for tasks that ran out of time. A graph-only task has no payment to look for.
+///
+/// These tasks have a deadline at most seven days after they started, so one that ended 30 days ago
+/// is never due. That limit lets the index skip them.
 fn or_payment_recheck_is_due(mode: EvaluatorMode) -> String {
     match mode {
         EvaluatorMode::Graph => String::new(),
         EvaluatorMode::Payment | EvaluatorMode::Mixed => format!(
-            "OR {}",
+            "OR (completed_at > statement_timestamp() - interval '30 days' AND {})",
             payment_recheck_is_due("(evaluator_snapshot->>'deadline_at')::timestamptz")
         ),
     }
