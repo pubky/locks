@@ -127,7 +127,7 @@ Handle lifecycle states as closed vocabulary:
 | `payment_deadline_expired` | Accepted payment request reached its payment deadline. |
 | `content_lock_deleted` | Content lock was deleted before verification completed. |
 
-All five outcomes are terminal: stop browser/Rust polling, issue no access credential, and grant no entitlement. Payment retries require a fresh Bundle ID and payment request; replaying same Bundle ID returns same terminal lifecycle. A deleted content lock must be recreated before any new attempt.
+All five outcomes end the attempt: stop browser/Rust polling, issue no access credential, and grant no entitlement. Payment retries require a fresh Bundle ID and payment request; replaying same Bundle ID does not start a new attempt. For seven days, `proposal_expired` and `payment_deadline_expired` can still change to `completed` if a payment made by the deadline becomes known later, so keep the Bundle ID and look it up again when the reader returns. A deleted content lock must be recreated before any new attempt.
 
 JS/WASM methods reject unknown statuses, unknown terminal reasons, secret-bearing fields, the superseded `connection_state` field on lifecycle responses, and invalid tuples. Other unknown fields are dropped: the methods return only the fields this SDK release knows. Keep application handling closed too:
 
