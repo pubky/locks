@@ -107,13 +107,17 @@ impl EvaluatorTaskKernel {
     }
 
     /// Latest time for the next attempt of a payment task, or `None` if it has ended for good.
+    ///
+    /// An attempt that the worker wanted by the deadline stays due by the deadline, also when the
+    /// deadline was reached in the meantime.
     pub fn payment_retry_limit(
         root_pending: bool,
         root_out_of_time: bool,
         deadline: OffsetDateTime,
         now: OffsetDateTime,
+        requested_due: OffsetDateTime,
     ) -> Option<OffsetDateTime> {
-        if root_pending && now < deadline {
+        if root_pending && (now < deadline || requested_due <= deadline) {
             Some(deadline)
         } else {
             (root_pending || root_out_of_time).then_some(deadline + PAYMENT_RECHECK_PERIOD)
@@ -169,5 +173,38 @@ pub fn build_evaluator_publication_with_path(
 fn invalid_state(message: impl Into<String>) -> ApplicationError {
     ApplicationError::InvalidVerificationTaskState {
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    const DEADLINE: OffsetDateTime = datetime!(2030-01-01 0:00 UTC);
+
+    #[test]
+    fn retry_limit_keeps_attempts_wanted_by_the_deadline_due_by_the_deadline() {
+        let last_check = Some(DEADLINE + PAYMENT_RECHECK_PERIOD);
+        let before = DEADLINE - Duration::SECOND;
+        let after = DEADLINE + Duration::SECOND;
+        let open = |now, requested_due| {
+            EvaluatorTaskKernel::payment_retry_limit(true, false, DEADLINE, now, requested_due)
+        };
+
+        assert_eq!(open(before, before), Some(DEADLINE));
+        assert_eq!(open(before, after), Some(DEADLINE));
+        assert_eq!(open(DEADLINE, before), Some(DEADLINE));
+        assert_eq!(open(after, DEADLINE), Some(DEADLINE));
+        // A payment that waits for its confirmations is asked for again later.
+        assert_eq!(open(after, after + Duration::MINUTE), last_check);
+        assert_eq!(
+            EvaluatorTaskKernel::payment_retry_limit(false, true, DEADLINE, after, after),
+            last_check
+        );
+        assert_eq!(
+            EvaluatorTaskKernel::payment_retry_limit(false, false, DEADLINE, after, after),
+            None
+        );
     }
 }

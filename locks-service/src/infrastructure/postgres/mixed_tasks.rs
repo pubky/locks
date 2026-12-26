@@ -285,6 +285,7 @@ impl MixedTaskClaimer for PostgresMixedTaskRepository {
                     root.is_out_of_time(),
                     snapshot.as_v1().deadline_at,
                     database_now,
+                    next_attempt_at,
                 )
                 .ok_or_else(|| invalid_state("mixed retry requires an open or timed out root"))?;
                 Ok((snapshot.to_json().map_err(snapshot_error)?, limit))

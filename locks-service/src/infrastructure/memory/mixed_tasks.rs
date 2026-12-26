@@ -392,6 +392,7 @@ impl MixedTaskClaimer for InMemoryMixedTaskRepository {
             root.is_out_of_time(),
             snapshot.as_v1().deadline_at,
             now,
+            requested_next,
         )
         .ok_or_else(|| invalid_state("mixed retry requires an open or timed out root"))?;
         let due = EvaluatorTaskKernel::retry_due(caller_now, requested_next, now, limit)?;
