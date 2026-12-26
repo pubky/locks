@@ -632,6 +632,10 @@ impl PaymentProviderStatus {
         }
     }
 
+    /// Whether a graph condition that was met by the deadline counts together with this payment.
+    ///
+    /// The payment must have been seen in full by the deadline. If its latest sample is a later one,
+    /// the evidence for its confirmations shows that.
     pub(crate) fn is_zero_conf_eligible(&self) -> bool {
         let eligible_lifecycle = self.is_accepted()
             && matches!(
@@ -646,7 +650,8 @@ impl PaymentProviderStatus {
                         PaymentSampleStatusV2::Detected | PaymentSampleStatusV2::Confirmed
                     ) && sample.outpoint.is_some()
                         && sample.amount_matched
-                        && sample.observed_at <= self.deadline
+                        && (sample.observed_at <= self.deadline
+                            || self.first_threshold_satisfied.is_some())
                 }),
                 PaymentAssetV2::Usdt => self.has_qualifying_evidence(),
             }

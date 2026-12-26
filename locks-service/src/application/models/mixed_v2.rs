@@ -248,7 +248,8 @@ impl MixedTaskSnapshotV1 {
             let zero_conf_satisfied = graph_satisfied && status.is_zero_conf_eligible();
             if !payment_live
                 || payment_satisfied != path_has_payment
-                || zero_conf_satisfied != path_has_graph
+                // Snapshots completed by earlier versions can leave out the graph.
+                || (path_has_graph && !zero_conf_satisfied)
                 || (self.payment.root == PaymentRootState::Satisfied) != payment_satisfied
             {
                 return Err("mixed satisfaction path diverges from evidence".to_owned());

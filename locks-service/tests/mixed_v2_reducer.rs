@@ -631,6 +631,39 @@ fn payment_first_seen_after_the_deadline_never_skips_its_confirmations() {
 }
 
 #[test]
+fn graph_condition_met_by_the_deadline_is_named_next_to_a_payment_known_later() {
+    let mut ended = with_status(status(
+        PaymentRequestStateV2::Accepted,
+        PaymentStateV2::Undetected,
+        None,
+    ));
+    ended
+        .record_graph_observation(
+            0,
+            GraphObservationOutcome::True,
+            DEADLINE - time::Duration::seconds(1),
+        )
+        .unwrap();
+    ended.root = MixedRootState::Expired(VerificationTerminalReason::PaymentDeadlineExpired);
+
+    let now = DEADLINE + time::Duration::hours(1);
+    let mut paid = paid_at(DEADLINE);
+    paid.current_sample.as_mut().unwrap().observed_at = now;
+    let checked = recheck_mixed_snapshot(&ended, paid, now).unwrap().unwrap();
+    assert_eq!(
+        checked.satisfied_by,
+        vec![SatisfiedByV2::Payment, SatisfiedByV2::ZeroConfGraph]
+    );
+
+    // Snapshots of earlier versions that name only the payment stay readable.
+    let mut stored = checked;
+    stored.satisfied_by = vec![SatisfiedByV2::Payment];
+    stored.validate().unwrap();
+    stored.satisfied_by = vec![SatisfiedByV2::ZeroConfGraph];
+    assert!(stored.validate().is_err());
+}
+
+#[test]
 fn payment_made_by_the_deadline_completes_a_purchase_that_ran_out_of_time() {
     for root in [
         MixedRootState::Expired(VerificationTerminalReason::ProposalExpired),

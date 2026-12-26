@@ -723,6 +723,7 @@ mod tests {
     use crate::nexus_http_client::NexusObservation;
 
     use super::*;
+    use crate::api::dtos::CreatorVerificationEvidenceHttpResponse;
 
     const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
     const READER: &str = "pubkyorhzqdiexwmi6iidktucgud63ufa5nwtsuzdxe176a8izd6jsqky";
@@ -1142,13 +1143,16 @@ mod tests {
         async fn run_at(&self, now: time::OffsetDateTime) -> VerificationTaskStatus {
             self.clock.set(now);
             while self.worker.run_once().await.unwrap() != MixedWorkerTick::Idle {}
+            self.stored_task().await.status
+        }
+
+        async fn stored_task(&self) -> MixedTaskRecord {
             let snapshot = self.task.snapshot.as_v1();
             self.repository
                 .get_mixed_task_by_handle(&snapshot.creator, &snapshot.bundle_id)
                 .await
                 .unwrap()
                 .unwrap()
-                .status
         }
 
         async fn satisfied_by(&self) -> Option<Vec<locks_core::verification::SatisfiedByV2>> {
@@ -1252,10 +1256,19 @@ mod tests {
                 purchase.run_at(known_at).await,
                 VerificationTaskStatus::Completed
             );
+            // The graph condition was met by the deadline too, so clients expect both.
             assert_eq!(
                 purchase.satisfied_by().await,
-                Some(vec![locks_core::verification::SatisfiedByV2::Payment])
+                Some(vec![
+                    locks_core::verification::SatisfiedByV2::Payment,
+                    locks_core::verification::SatisfiedByV2::ZeroConfGraph,
+                ])
             );
+            let evidence = serde_json::to_value(CreatorVerificationEvidenceHttpResponse::from(
+                purchase.stored_task().await,
+            ))
+            .unwrap();
+            locks_sdk::CreatorLocks::parse_mixed_verification_evidence_response(evidence).unwrap();
             assert_eq!(purchase.nexus.0.load(Ordering::SeqCst), 1);
         }
     }
