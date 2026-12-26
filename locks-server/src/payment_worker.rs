@@ -618,7 +618,7 @@ mod tests {
     use locks_service::application::models::{
         BitcoinOutpointV2, FIRST_PAYMENT_RECHECK_DELAY, PAYMENT_RECHECK_PERIOD, PaymentAssetV2,
         PaymentInvoiceState, PaymentProviderStatus, PaymentRequestStateV2, PaymentSampleStatusV2,
-        PaymentSampleV2, PaymentStateV2, VerificationTaskStatus,
+        PaymentSampleV2, PaymentStateV2, UsdtArbitrumEvidenceV2, VerificationTaskStatus,
     };
     use locks_service::application::ports::{
         AdmitPaymentTask, PaymentProviderCreateResponse, PaymentTaskRepository,
@@ -702,13 +702,14 @@ mod tests {
     }
 
     async fn admit(repository: &InMemoryPaymentTaskRepository) -> PaymentTaskRecord {
-        admit_purchase(repository, 1, BUNDLE, 1).await
+        admit_purchase(repository, 1, BUNDLE, "BTC", 1).await
     }
 
     async fn admit_purchase(
         repository: &InMemoryPaymentTaskRepository,
         number: u8,
         bundle_id: &str,
+        asset: &str,
         minimum_confirmations: u8,
     ) -> PaymentTaskRecord {
         let creator = CreatorPubky::from_str(CREATOR).unwrap();
@@ -732,7 +733,7 @@ mod tests {
                 payment: PaymentPolicyV2 {
                     recipient_pubky: creator,
                     amount: "50000".to_owned(),
-                    asset: "BTC".to_owned(),
+                    asset: asset.to_owned(),
                     minimum_confirmations,
                 },
                 verification_window_seconds: 300,
@@ -1278,6 +1279,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usdt_payment_counts_when_it_becomes_known_later_if_it_was_made_in_time() {
+        let known_at = DEADLINE + MINUTE * 60;
+        for (paid_on_time, expected) in [
+            (true, VerificationTaskStatus::Completed),
+            (false, VerificationTaskStatus::Expired),
+        ] {
+            let purchases = Purchases::new(Box::new(move |bundle, now| {
+                let status = if now < known_at {
+                    unpaid(bundle, now)
+                } else {
+                    PaymentProviderStatus {
+                        usdt_arbitrum: Some(UsdtArbitrumEvidenceV2 {
+                            confirmations: 1,
+                            amount_matched: true,
+                            paid_on_time,
+                            finalized: false,
+                        }),
+                        ..answer(
+                            bundle,
+                            PaymentRequestStateV2::Accepted,
+                            PaymentStateV2::Confirmed,
+                        )
+                    }
+                };
+                Ok(PaymentProviderStatus {
+                    asset: PaymentAssetV2::Usdt,
+                    ..status
+                })
+            }));
+            admit_purchase(&purchases.repository, 1, BUNDLE, "USDT", 1).await;
+
+            purchases.run_until(known_at - SECOND, SECOND * 10).await;
+            assert_eq!(
+                purchases.task(BUNDLE).await.status,
+                VerificationTaskStatus::Expired
+            );
+            assert!(!purchases.has_access(BUNDLE).await);
+
+            purchases
+                .run_until(known_at + MINUTE * 62, SECOND * 10)
+                .await;
+            assert_eq!(purchases.task(BUNDLE).await.status, expected);
+            assert_eq!(purchases.has_access(BUNDLE).await, paid_on_time);
+        }
+    }
+
+    #[tokio::test]
     async fn payment_seen_in_time_waits_for_its_confirmations() {
         for minimum_confirmations in [0, 1, 3] {
             let purchases = Purchases::new(Box::new(move |bundle, now| {
@@ -1292,7 +1340,14 @@ mod tests {
                     payment(bundle, seen_at, mined, minimum_confirmations)
                 })
             }));
-            admit_purchase(&purchases.repository, 1, BUNDLE, minimum_confirmations).await;
+            admit_purchase(
+                &purchases.repository,
+                1,
+                BUNDLE,
+                "BTC",
+                minimum_confirmations,
+            )
+            .await;
 
             let confirmed_at = DEADLINE + MINUTE * 60 * i32::from(minimum_confirmations);
             if minimum_confirmations > 0 {
@@ -1518,7 +1573,7 @@ mod tests {
             VerificationTaskStatus::Expired
         );
 
-        admit_purchase(&purchases.repository, 2, NEXT_BUNDLE, 1).await;
+        admit_purchase(&purchases.repository, 2, NEXT_BUNDLE, "BTC", 1).await;
         purchases.run_until(DEADLINE + MINUTE * 9, SECOND).await;
         assert_eq!(
             purchases.task(BUNDLE).await.status,

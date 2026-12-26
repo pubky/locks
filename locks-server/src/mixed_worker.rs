@@ -1155,6 +1155,14 @@ mod tests {
                 .unwrap()
         }
 
+        async fn assert_sdk_accepts_the_evidence(&self) {
+            let evidence = serde_json::to_value(CreatorVerificationEvidenceHttpResponse::from(
+                self.stored_task().await,
+            ))
+            .unwrap();
+            locks_sdk::CreatorLocks::parse_mixed_verification_evidence_response(evidence).unwrap();
+        }
+
         async fn satisfied_by(&self) -> Option<Vec<locks_core::verification::SatisfiedByV2>> {
             let snapshot = self.task.snapshot.as_v1();
             self.entitlements
@@ -1227,11 +1235,10 @@ mod tests {
     async fn purchase_that_ran_out_of_time_completes_when_its_payment_becomes_known() {
         use locks_core::verification::SatisfiedByV2::{Payment, ZeroConfGraph};
 
-        for (known_after, has_current_sample) in [
-            (time::Duration::minutes(4), true),
-            (time::Duration::hours(1), true),
-            (time::Duration::hours(1), false),
-            (time::Duration::days(2), true),
+        for known_after in [
+            time::Duration::minutes(4),
+            time::Duration::hours(1),
+            time::Duration::days(2),
         ] {
             let purchase = Purchase::new(provider_status(PaymentRequestStateV2::Accepted)).await;
             purchase.run_at(NOW).await;
@@ -1254,26 +1261,72 @@ mod tests {
             assert_eq!(purchase.satisfied_by().await, None);
 
             let known_at = DEADLINE + known_after;
-            let mut paid = payment(known_at, 1);
-            // The graph condition was met by the deadline too.
-            let mut satisfied_by = vec![Payment, ZeroConfGraph];
-            if !has_current_sample {
-                paid.payment_state = PaymentStateV2::Undetected;
-                paid.current_sample = None;
-                satisfied_by.pop();
-            }
-            purchase.provider.set(paid);
+            purchase.provider.set(payment(known_at, 1));
             assert_eq!(
                 purchase.run_at(known_at).await,
                 VerificationTaskStatus::Completed
             );
-            assert_eq!(purchase.satisfied_by().await, Some(satisfied_by));
-            let evidence = serde_json::to_value(CreatorVerificationEvidenceHttpResponse::from(
-                purchase.stored_task().await,
-            ))
-            .unwrap();
-            locks_sdk::CreatorLocks::parse_mixed_verification_evidence_response(evidence).unwrap();
+            // The graph condition was met by the deadline too.
+            assert_eq!(
+                purchase.satisfied_by().await,
+                Some(vec![Payment, ZeroConfGraph])
+            );
+            purchase.assert_sdk_accepts_the_evidence().await;
             assert_eq!(purchase.nexus.0.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_that_has_disappeared_counts_until_the_provider_calls_it_expired() {
+        use locks_core::verification::SatisfiedByV2::{Payment, ZeroConfGraph};
+
+        // The provider gives a payment two more minutes after the deadline.
+        for (asked_after, payment_state, status, satisfied_by) in [
+            (
+                time::Duration::minutes(1),
+                PaymentStateV2::Undetected,
+                VerificationTaskStatus::Completed,
+                Some(vec![Payment]),
+            ),
+            (
+                time::Duration::minutes(3),
+                PaymentStateV2::Expired,
+                VerificationTaskStatus::Expired,
+                None,
+            ),
+        ] {
+            let purchase = Purchase::new(provider_status(PaymentRequestStateV2::Accepted)).await;
+            purchase.run_at(NOW).await;
+            purchase.run_at(NOW + time::Duration::seconds(6)).await;
+            assert_eq!(purchase.nexus.0.load(Ordering::SeqCst), 1);
+
+            let asked_at = DEADLINE + asked_after;
+            purchase.provider.set(PaymentProviderStatus {
+                payment_state,
+                current_sample: Some(PaymentSampleV2 {
+                    observed_at: asked_at,
+                    status: PaymentSampleStatusV2::Undetected,
+                    outpoint: None,
+                    confirmations: 0,
+                    amount_matched: false,
+                }),
+                ..payment(asked_at, 1)
+            });
+            assert_eq!(purchase.run_at(asked_at).await, status);
+            assert_eq!(purchase.satisfied_by().await, satisfied_by);
+            purchase.assert_sdk_accepts_the_evidence().await;
+
+            let back_at = DEADLINE + time::Duration::hours(1);
+            purchase.provider.set(payment(back_at, 1));
+            assert_eq!(
+                purchase.run_at(back_at).await,
+                VerificationTaskStatus::Completed
+            );
+            assert_eq!(
+                purchase.satisfied_by().await,
+                satisfied_by.or(Some(vec![Payment, ZeroConfGraph]))
+            );
+            purchase.assert_sdk_accepts_the_evidence().await;
         }
     }
 
