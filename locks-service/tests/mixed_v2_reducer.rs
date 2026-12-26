@@ -714,8 +714,13 @@ fn payment_that_disappeared_at_the_deadline_still_counts_when_it_is_back() {
     for (request_state, evidence, expected) in [
         (
             PaymentRequestStateV2::ProposalExpired,
-            evidence,
+            evidence.clone(),
             MixedRootState::Expired(VerificationTerminalReason::ProposalExpired),
+        ),
+        (
+            PaymentRequestStateV2::Accepted,
+            evidence,
+            MixedRootState::Expired(VerificationTerminalReason::PaymentDeadlineExpired),
         ),
         (
             PaymentRequestStateV2::Proposed,

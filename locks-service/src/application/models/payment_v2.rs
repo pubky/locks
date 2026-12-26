@@ -592,6 +592,15 @@ impl PaymentProviderStatus {
         }
     }
 
+    /// Whether the provider says that the purchase wasn't paid in time, as far as it knows now.
+    ///
+    /// Evidence next to that belongs to a payment that has disappeared again. It can still come
+    /// back.
+    pub(crate) fn is_expired(&self) -> bool {
+        self.request_state == PaymentRequestStateV2::ProposalExpired
+            || self.payment_state == PaymentStateV2::Expired
+    }
+
     fn is_accepted(&self) -> bool {
         matches!(
             self.request_state,
