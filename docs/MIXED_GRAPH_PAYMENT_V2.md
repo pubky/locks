@@ -12,7 +12,9 @@ Mixed Content Lock v2 combines one graph policy with one Paykit payment policy. 
 
 Mixed tasks use one deadline, revision, claim lease, CAS transition stream, publication fence, and immutable entitlement payload. Public states are `pending`, `in_progress`, `publishing_entitlement`, `completed`, `expired`, and `failed`.
 
-At deadline, terminal precedence is:
+The Graph condition must be true by the deadline, and Locks does not ask Nexus after it. The payment part follows the [payment-only rules](PAYMENT_ONLY_V2.md#admission-provider-and-deadline-behavior): the task stays `pending` while the provider has not decided whether it was paid in time.
+
+After that, terminal precedence is:
 
 1. payment rejected/canceled/proposal-expired/deadline-expired -> `expired`;
 2. payment conflict/invalid response -> `failed`;
@@ -20,7 +22,9 @@ At deadline, terminal precedence is:
 4. Graph invalid response -> `failed/invalid_verifier_response`;
 5. Graph false -> `expired/graph_condition_not_observed_by_deadline`.
 
-First timely payment threshold and first true Graph observations are sticky audit evidence. Current provider status remains authoritative for payment eligibility. Evidence observed after deadline is ignored.
+First timely payment threshold and first true Graph observations are sticky audit evidence. Current provider status remains authoritative for payment eligibility. Payments made and Graph conditions met after the deadline are ignored.
+
+Tasks that ended with `proposal_expired`, `payment_deadline_expired`, `verification_unavailable_by_deadline`, or `graph_condition_not_observed_by_deadline` keep their public status, but Locks checks their payment until seven days and one hour after the deadline. If the provider then reports qualifying evidence from before the deadline, the task moves through `publishing_entitlement` to `completed`, exactly once. If the Graph condition was met by the deadline as well, `satisfied_by` names both, unless the payment has lost its current sample.
 
 ## Public API
 

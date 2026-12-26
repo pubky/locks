@@ -60,9 +60,17 @@ Locks classifies exact replay or conflict before mutable lock lookup. New admiss
 - `POST /v2/invoices`
 - `POST /v2/invoices/status`
 
-External calls may start only while `now < deadline`. BTC provider evidence with `observed_at == deadline` is timely even when response arrives later. BTC `current_sample` can decrease or disappear after reorg; first threshold-satisfying evidence is immutable. USDT satisfaction instead requires amount-matched, on-time verified Arbitrum inclusion with at least one Arbitrum confirmation. BTC confirmation thresholds are never compared with USDT confirmation counts. A USDT denomination, aggregate payment state, or offered BTC conversion is not USDT payment evidence.
+Locks creates an invoice only while `now < deadline`, but keeps asking for its status afterwards, because a payment made by the deadline counts whenever it becomes known. BTC provider evidence with `observed_at == deadline` is timely even when response arrives later. BTC `current_sample` can decrease or disappear after reorg; first threshold-satisfying evidence is immutable. If the provider reports an expired proposal or payment next to that evidence, the payment has disappeared again and doesn't satisfy the lock unless it comes back. USDT satisfaction instead requires amount-matched, on-time verified Arbitrum inclusion with at least one Arbitrum confirmation. BTC confirmation thresholds are never compared with USDT confirmation counts. A USDT denomination, aggregate payment state, or offered BTC conversion is not USDT payment evidence.
 
-HTTP `400`, `401`, `403`, or malformed success data terminalize as `invalid_verifier_response`; `409` terminalizes as `verification_conflict`. `404`, `429`, `5xx`, and transport failures retry only until Locks deadline. Proposal expiry is distinct from Locks verification deadline.
+HTTP `400`, `401`, `403`, or malformed success data terminalize as `invalid_verifier_response`; `409` terminalizes as `verification_conflict`. `404`, `429`, `5xx`, and transport failures are retried. Proposal expiry is distinct from Locks verification deadline.
+
+At the deadline:
+
+- A task stays `pending` while the provider has not decided whether it was paid in time. That is the case until the provider answers with an expired proposal or payment, and while a full payment that it saw in time waits for confirmations.
+- Without an answer that leaves the payment open, the task ends as `failed/verification_unavailable_by_deadline`.
+- An unpaid task ends as `expired/proposal_expired` or `expired/payment_deadline_expired` when the provider says so, normally within three minutes.
+
+Locks keeps checking tasks that ended with one of these three reasons, from about once a minute down to once an hour, until seven days and one hour after the deadline. Their public status does not change meanwhile, so a reader can start a new purchase at once. If the provider then reports qualifying evidence from before the deadline, the task moves through `publishing_entitlement` to `completed`, exactly once. A payment made after the deadline never satisfies the lock. Tasks that ended as rejected, canceled, conflicting, or invalid are never checked again, and neither are those of deleted locks. A task that is still `pending` seven days and one hour after its deadline ends.
 
 Payment task claims, retries, snapshot writes, and publication use revision/lease fencing. Satisfied entitlement publication is durable and restart-safe. Graph-only v2 and payment v1 stay in separate evaluator lanes.
 

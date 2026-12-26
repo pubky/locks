@@ -8,6 +8,10 @@ use crate::application::models::{
     VerificationTerminalReason,
 };
 use crate::application::ports::VerificationTaskClaimer;
+use crate::infrastructure::postgres::payment_rechecks::{
+    LOCK_IS_NOT_DELETED, payment_recheck_is_due,
+};
+use crate::infrastructure::postgres::proof_admission::lock_proof_admission;
 use crate::infrastructure::postgres::verification_tasks::{
     VERIFICATION_TASK_ROW_COLUMNS, VerificationTaskRow, row_to_task, status_to_database,
     verified_proof_bundle_to_json,
@@ -52,7 +56,8 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
                 WHERE ((status = 'pending'
                         AND (next_attempt_at IS NULL OR next_attempt_at <= clock_timestamp()))
                        OR (status IN ('in_progress', 'publishing_entitlement')
-                           AND claim_expires_at <= clock_timestamp()))
+                           AND claim_expires_at <= clock_timestamp())
+                       OR ({recheck_is_due} AND {LOCK_IS_NOT_DELETED}))
                   AND creator = split_part(submitted_proof_bundle->>'pubky_lock_resource', '/', 1)
                   AND bundle_id = submitted_proof_bundle->>'bundle_id'
                   AND invoice_admission_phase = 'ready'
@@ -71,11 +76,12 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
                           AND payment_deadline > invoice_created_at
                       )
                   )
-                ORDER BY submitted_at
+                ORDER BY status = 'expired', submitted_at
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
-            RETURNING {VERIFICATION_TASK_ROW_COLUMNS}"
+            RETURNING {VERIFICATION_TASK_ROW_COLUMNS}",
+            recheck_is_due = payment_recheck_is_due("payment_deadline"),
         );
         let row = sqlx::query_as::<_, VerificationTaskRow>(&sql)
             .bind(worker_id)
@@ -102,10 +108,8 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
         let sql = format!(
             "UPDATE verification_tasks
             SET
-                status = 'pending',
-                started_at = NULL,
-                completed_at = NULL,
-                failure_message = NULL,
+                status = CASE WHEN status = 'in_progress' THEN 'pending' ELSE status END,
+                started_at = CASE WHEN status = 'in_progress' THEN NULL ELSE started_at END,
                 claimed_by = NULL,
                 claim_token = NULL,
                 claim_expires_at = NULL,
@@ -113,7 +117,7 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
                 last_attempt_error = NULL,
                 updated_at = $4
             WHERE task_id = $1::uuid
-              AND status = 'in_progress'
+              AND status IN ('in_progress', 'expired')
               AND claimed_by = $2
               AND claim_token = $3
               AND claim_expires_at > clock_timestamp()
@@ -153,9 +157,14 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
             });
         }
         let expected_status = match task.status {
-            VerificationTaskStatus::PublishingEntitlement => "in_progress",
-            VerificationTaskStatus::Completed => "publishing_entitlement",
-            VerificationTaskStatus::Failed | VerificationTaskStatus::Expired => "in_progress",
+            // A task that ran out of time can still turn out to be paid by its deadline.
+            VerificationTaskStatus::PublishingEntitlement => format!(
+                "(status = 'in_progress' OR (status = 'expired' AND {LOCK_IS_NOT_DELETED}))"
+            ),
+            VerificationTaskStatus::Completed => "status = 'publishing_entitlement'".to_owned(),
+            VerificationTaskStatus::Failed | VerificationTaskStatus::Expired => {
+                "status = 'in_progress'".to_owned()
+            }
             VerificationTaskStatus::Pending | VerificationTaskStatus::InProgress => unreachable!(),
         };
         let entitlement_to_publish = task
@@ -179,7 +188,7 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
                  last_attempt_error = NULL,
                  updated_at = $4
              WHERE task_id = $1::uuid
-               AND status = $12
+               AND {expected_status}
                AND claimed_by = $2
                AND claim_token = $3
                AND claim_expires_at > clock_timestamp()
@@ -187,6 +196,12 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
                AND evaluator_mode IS NULL AND evaluator_snapshot IS NULL
              RETURNING {VERIFICATION_TASK_ROW_COLUMNS}"
         );
+        let mut transaction = self.pool.begin().await.map_err(storage_error)?;
+        if retain_claim {
+            // A deletion of the Lock starts either before this publication or after it.
+            let lock_id = task.submitted_proof_bundle.pubky_lock_resource.lock_id();
+            lock_proof_admission(&mut transaction, &task.creator, lock_id).await?;
+        }
         let row = sqlx::query_as::<_, VerificationTaskRow>(&sql)
             .bind(task.task_id.to_string())
             .bind(worker_id)
@@ -199,10 +214,10 @@ impl VerificationTaskClaimer for PostgresVerificationTaskClaimer {
             .bind(task.terminal_reason.map(VerificationTerminalReason::as_str))
             .bind(entitlement_to_publish)
             .bind(retain_claim)
-            .bind(expected_status)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(storage_error)?;
+        transaction.commit().await.map_err(storage_error)?;
 
         row.map(row_to_task).transpose()
     }

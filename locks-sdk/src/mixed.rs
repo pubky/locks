@@ -455,10 +455,11 @@ pub fn parse_creator_mixed_verification_evidence_response(
         response.status,
         VerificationTaskStatus::PublishingEntitlement | VerificationTaskStatus::Completed
     );
+    // A graph that was met needn't be named next to a payment that later lost its current sample.
     let satisfaction_valid = if successful {
         provider_live
             && payment_satisfied == path_has_payment
-            && graph_satisfied == path_has_graph
+            && (graph_satisfied || !path_has_graph)
             && (path_has_payment || path_has_graph)
     } else {
         response.satisfied_by.is_empty()

@@ -4,11 +4,14 @@ use locks_core::ids::{BundleId, CreatorPubky, PubkyLockResource};
 use locks_core::lock_policy::{PaymentAssetV2, PaymentPolicyV2};
 use locks_core::verification::{SUBMITTED_PROOF_BUNDLE_V2_VERSION, SubmittedProofBundleV2};
 use locks_service::application::models::{
-    BitcoinOutpointV2, PaymentInvoiceState, PaymentProviderStatus, PaymentRailEvidenceV2,
-    PaymentRequestStateV2, PaymentRootState, PaymentSampleStatusV2, PaymentSampleV2,
-    PaymentStateV2, PaymentTaskSnapshotV1, UsdtArbitrumEvidenceV2, VerificationTerminalReason,
+    BitcoinOutpointV2, PAYMENT_RECHECK_PERIOD, PaymentInvoiceState, PaymentProviderStatus,
+    PaymentRailEvidenceV2, PaymentRequestStateV2, PaymentRootState, PaymentSampleStatusV2,
+    PaymentSampleV2, PaymentStateV2, PaymentTaskSnapshotV1, UsdtArbitrumEvidenceV2,
+    VerificationTerminalReason,
 };
-use locks_service::application::payment_v2_reducer::reduce_payment_snapshot;
+use locks_service::application::payment_v2_reducer::{
+    recheck_payment_snapshot, reduce_payment_answer, reduce_payment_snapshot,
+};
 use time::macros::datetime;
 
 const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
@@ -359,4 +362,291 @@ fn exact_admission_binding_survives_mutable_payment_progress() {
     changed.payment.amount = "50001".to_owned();
     changed.payment.amount_units = 50_001;
     assert!(!progressed.has_same_admission_binding(&changed));
+}
+
+const UNAVAILABLE: PaymentRootState =
+    PaymentRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline);
+
+fn with_status(status: PaymentProviderStatus) -> PaymentTaskSnapshotV1 {
+    let mut state = snapshot(1);
+    state
+        .apply_create_response(
+            status.invoice_created_at,
+            status.proposal_expires_at,
+            status.deadline,
+        )
+        .unwrap();
+    state.apply_status(status).unwrap();
+    state
+}
+
+/// A payment that the provider has seen, but that does not have its confirmations yet.
+fn detected(observed_at: time::OffsetDateTime, amount_matched: bool) -> PaymentProviderStatus {
+    let mut status = status(
+        PaymentRequestStateV2::Accepted,
+        PaymentStateV2::Detected,
+        None,
+    );
+    status.current_sample = Some(PaymentSampleV2 {
+        amount_matched,
+        ..sample(observed_at, 0)
+    });
+    status
+}
+
+fn ended(root: PaymentRootState) -> PaymentTaskSnapshotV1 {
+    let mut state = with_status(status(
+        PaymentRequestStateV2::Proposed,
+        PaymentStateV2::Undetected,
+        None,
+    ));
+    state.root = root;
+    state
+}
+
+fn paid_at(observed_at: time::OffsetDateTime) -> PaymentProviderStatus {
+    status(
+        PaymentRequestStateV2::Accepted,
+        PaymentStateV2::Confirmed,
+        Some(sample(observed_at, 1)),
+    )
+}
+
+#[test]
+fn unanswered_proposal_stays_pending_until_the_deadline() {
+    let mut state = ended(PaymentRootState::Pending);
+    // The proposal has expired, but the provider has not said so.
+    reduce_payment_answer(&mut state, DEADLINE - time::Duration::seconds(1)).unwrap();
+    assert_eq!(state.root, PaymentRootState::Pending);
+}
+
+#[test]
+fn undecided_answer_after_the_deadline_keeps_the_task_pending() {
+    let undetected = |request_state| status(request_state, PaymentStateV2::Undetected, None);
+    for answer in [
+        undetected(PaymentRequestStateV2::Proposed),
+        undetected(PaymentRequestStateV2::Accepted),
+        detected(DEADLINE + time::Duration::seconds(1), true),
+        detected(DEADLINE + time::Duration::seconds(1), false),
+    ] {
+        for now in [
+            DEADLINE,
+            DEADLINE + time::Duration::minutes(2),
+            DEADLINE + PAYMENT_RECHECK_PERIOD - time::Duration::seconds(1),
+        ] {
+            let mut state = with_status(answer.clone());
+            reduce_payment_answer(&mut state, now).unwrap();
+            assert_eq!(state.root, PaymentRootState::Pending, "{answer:?} at {now}");
+        }
+        let mut state = with_status(answer);
+        reduce_payment_answer(&mut state, DEADLINE + PAYMENT_RECHECK_PERIOD).unwrap();
+        assert_eq!(state.root, UNAVAILABLE);
+    }
+}
+
+#[test]
+fn without_an_answer_only_a_fully_seen_payment_stays_pending_after_the_deadline() {
+    let seen_at = DEADLINE - time::Duration::seconds(1);
+    for (stored, expected) in [
+        (detected(seen_at, true), PaymentRootState::Pending),
+        (detected(seen_at, false), UNAVAILABLE),
+        (
+            status(
+                PaymentRequestStateV2::Accepted,
+                PaymentStateV2::Undetected,
+                None,
+            ),
+            UNAVAILABLE,
+        ),
+        (
+            status(
+                PaymentRequestStateV2::Proposed,
+                PaymentStateV2::Undetected,
+                None,
+            ),
+            UNAVAILABLE,
+        ),
+    ] {
+        let mut state = with_status(stored);
+        reduce_payment_snapshot(&mut state, DEADLINE).unwrap();
+        assert_eq!(state.root, expected);
+    }
+}
+
+#[test]
+fn usdt_transfer_seen_in_time_stays_pending_until_it_is_credited() {
+    let transfer = UsdtArbitrumEvidenceV2 {
+        confirmations: 0,
+        amount_matched: true,
+        paid_on_time: true,
+        finalized: false,
+    };
+    for (paid_on_time, expected) in [(true, PaymentRootState::Pending), (false, UNAVAILABLE)] {
+        let mut state = usdt_snapshot(Some(UsdtArbitrumEvidenceV2 {
+            paid_on_time,
+            ..transfer.clone()
+        }));
+        state.provider_status.as_mut().unwrap().payment_state = PaymentStateV2::Detected;
+        reduce_payment_snapshot(&mut state, DEADLINE).unwrap();
+        assert_eq!(state.root, expected);
+    }
+}
+
+#[test]
+fn provider_decision_after_the_deadline_ends_the_task() {
+    for (request_state, payment_state, reason) in [
+        (
+            PaymentRequestStateV2::ProposalExpired,
+            PaymentStateV2::Undetected,
+            VerificationTerminalReason::ProposalExpired,
+        ),
+        (
+            PaymentRequestStateV2::Accepted,
+            PaymentStateV2::Expired,
+            VerificationTerminalReason::PaymentDeadlineExpired,
+        ),
+    ] {
+        let mut state = with_status(status(request_state, payment_state, None));
+        reduce_payment_answer(&mut state, DEADLINE + time::Duration::minutes(2)).unwrap();
+        assert_eq!(state.root, PaymentRootState::Expired(reason));
+    }
+}
+
+#[test]
+fn payment_made_by_the_deadline_counts_however_late_it_becomes_known() {
+    for reason in [
+        PaymentRootState::Expired(VerificationTerminalReason::ProposalExpired),
+        PaymentRootState::Expired(VerificationTerminalReason::PaymentDeadlineExpired),
+        UNAVAILABLE,
+    ] {
+        for paid in [DEADLINE - time::Duration::seconds(1), DEADLINE] {
+            for known_after in [
+                time::Duration::minutes(1),
+                time::Duration::hours(1),
+                time::Duration::days(2),
+            ] {
+                let current = ended(reason);
+                let checked =
+                    recheck_payment_snapshot(&current, paid_at(paid), DEADLINE + known_after)
+                        .unwrap()
+                        .expect("a payment in time completes the task");
+                assert_eq!(checked.root, PaymentRootState::Satisfied);
+                checked.validate_progress_from(&current).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn payment_made_after_the_deadline_never_counts() {
+    let current = ended(PaymentRootState::Expired(
+        VerificationTerminalReason::ProposalExpired,
+    ));
+    let now = DEADLINE + time::Duration::hours(1);
+    let late = DEADLINE + time::Duration::seconds(1);
+
+    assert!(recheck_payment_snapshot(&current, paid_at(late), now).is_err());
+    for answer in [
+        status(
+            PaymentRequestStateV2::Accepted,
+            PaymentStateV2::Expired,
+            None,
+        ),
+        detected(late, true),
+    ] {
+        assert_eq!(
+            recheck_payment_snapshot(&current, answer, now).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn payment_is_found_although_the_invoice_response_was_lost() {
+    let mut current = snapshot(1);
+    current.root = UNAVAILABLE;
+    let checked = recheck_payment_snapshot(
+        &current,
+        paid_at(DEADLINE),
+        DEADLINE + time::Duration::minutes(1),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(checked.root, PaymentRootState::Satisfied);
+    assert!(matches!(
+        checked.invoice,
+        PaymentInvoiceState::Created { .. }
+    ));
+}
+
+#[test]
+fn payment_that_disappeared_at_the_deadline_still_counts_when_it_is_back() {
+    let paid = paid_at(DEADLINE);
+    let evidence = paid.first_threshold_satisfied.clone();
+    let now = DEADLINE + time::Duration::minutes(3);
+    for (request_state, evidence, expected) in [
+        (
+            PaymentRequestStateV2::ProposalExpired,
+            evidence.clone(),
+            PaymentRootState::Expired(VerificationTerminalReason::ProposalExpired),
+        ),
+        (
+            PaymentRequestStateV2::Accepted,
+            evidence,
+            PaymentRootState::Expired(VerificationTerminalReason::PaymentDeadlineExpired),
+        ),
+        (
+            PaymentRequestStateV2::Proposed,
+            None,
+            PaymentRootState::Failed(VerificationTerminalReason::VerificationUnavailableByDeadline),
+        ),
+    ] {
+        let mut state = with_status(status(request_state, PaymentStateV2::Expired, evidence));
+        reduce_payment_answer(&mut state, now).unwrap();
+        assert_eq!(state.root, expected);
+
+        let checked = recheck_payment_snapshot(&state, paid.clone(), now)
+            .unwrap()
+            .expect("the payment is back");
+        assert_eq!(checked.root, PaymentRootState::Satisfied);
+        checked.validate_progress_from(&state).unwrap();
+    }
+}
+
+#[test]
+fn only_a_task_that_ran_out_of_time_can_still_be_paid() {
+    for root in [
+        PaymentRootState::Expired(VerificationTerminalReason::PaymentRequestRejected),
+        PaymentRootState::Expired(VerificationTerminalReason::PaymentRequestCanceled),
+        PaymentRootState::Expired(VerificationTerminalReason::ContentLockDeleted),
+        PaymentRootState::Failed(VerificationTerminalReason::InvalidVerifierResponse),
+        PaymentRootState::Failed(VerificationTerminalReason::VerificationConflict),
+    ] {
+        let current = ended(root);
+        let now = DEADLINE + time::Duration::minutes(1);
+        assert_eq!(
+            recheck_payment_snapshot(&current, paid_at(DEADLINE), now).unwrap(),
+            None
+        );
+        let mut changed = current.clone();
+        changed.apply_status(paid_at(DEADLINE)).unwrap();
+        changed.root = PaymentRootState::Satisfied;
+        assert!(changed.validate_progress_from(&current).is_err());
+    }
+}
+
+#[test]
+fn task_that_ran_out_of_time_can_only_change_to_satisfied() {
+    let current = ended(PaymentRootState::Expired(
+        VerificationTerminalReason::ProposalExpired,
+    ));
+    for root in [
+        PaymentRootState::Pending,
+        PaymentRootState::Expired(VerificationTerminalReason::PaymentDeadlineExpired),
+        UNAVAILABLE,
+    ] {
+        let mut changed = current.clone();
+        changed.root = root;
+        assert!(changed.validate_progress_from(&current).is_err());
+    }
 }

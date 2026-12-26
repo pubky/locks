@@ -503,7 +503,9 @@ impl InvoiceAdmissionRepository for InMemoryVerificationTaskRepository {
             fence_record.invoice_admission_ready = true;
         }
         if let Some(claimer) = self.verification_task_claimer() {
-            claimer.mark_invoice_admission_ready(task_id).await;
+            claimer
+                .mark_invoice_admission_ready(task_id, payment_deadline)
+                .await;
         }
         Ok(Some(record))
     }

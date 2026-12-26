@@ -130,6 +130,12 @@ impl<'a> CompleteVerificationTaskUseCase<'a> {
                 record: "verification_task",
             })?;
 
+        if task.status == VerificationTaskStatus::Expired {
+            return Err(ApplicationError::InvalidVerificationTaskState {
+                message: "an expired task can only be completed under a worker claim".to_owned(),
+            });
+        }
+
         if task.status == VerificationTaskStatus::PublishingEntitlement {
             let entitlement = task.entitlement_to_publish.clone().ok_or_else(|| {
                 ApplicationError::InvalidVerificationTaskState {
@@ -254,6 +260,64 @@ impl<'a> CompleteVerificationTaskUseCase<'a> {
             .await
     }
 
+    /// Checks once more whether a task that ran out of time was paid by its deadline.
+    ///
+    /// Unless the verifier now accepts the payment, the task stays as it ended and
+    /// `VerificationPending` asks for another check.
+    async fn recheck_payment(
+        &self,
+        task: VerificationTaskRecord,
+    ) -> Result<CompletedVerificationTask, ApplicationError> {
+        let verification_result = match self.verify_expired_task(&task).await {
+            Ok(Some(verification_result)) => verification_result,
+            Ok(None) => return Err(ApplicationError::VerificationPending),
+            Err(error @ ApplicationError::PaykitPaymentStatusConflict) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    task_id = %task.task_id,
+                    reason = viewer_safe_failure_message(&error),
+                    "expired task could not be checked for a payment"
+                );
+                return Err(ApplicationError::VerificationPending);
+            }
+        };
+        let entitlement = VerifiedProofBundle {
+            version: VERIFIED_PROOF_BUNDLE_VERSION,
+            bundle_id: task.submitted_proof_bundle.bundle_id.clone(),
+            pubky_lock_resource: task.submitted_proof_bundle.pubky_lock_resource.clone(),
+            verification_result,
+            entitlement_lifetime: EntitlementLifetime::Unbounded,
+        };
+        let task_id = task.task_id;
+        let task = task.begin_entitlement_publication(entitlement.clone())?;
+        self.tasks.update_verification_task(task.clone()).await?;
+        self.publish_entitlement_and_complete(task_id, task, entitlement)
+            .await
+    }
+
+    async fn verify_expired_task(
+        &self,
+        task: &VerificationTaskRecord,
+    ) -> Result<Option<VerificationResult>, ApplicationError> {
+        let pubky_lock_resource = &task.submitted_proof_bundle.pubky_lock_resource;
+        let content_lock = self
+            .content_locks
+            .get_content_lock(
+                pubky_lock_resource.creator(),
+                pubky_lock_resource.content_lock_path(),
+            )
+            .await?
+            .ok_or(ApplicationError::ContentLockUnavailable)?;
+        verify_content_lock_identity(&content_lock, pubky_lock_resource.content_lock_path())?;
+        let VerificationDecision::Satisfied(verification_result) =
+            self.verify_criteria(task, &content_lock).await?
+        else {
+            return Ok(None);
+        };
+        let entitled = evaluate_entitlement(&content_lock, &verification_result)?;
+        Ok(entitled.then_some(verification_result))
+    }
+
     /// Runs verifier work for a worker-owned lease and fences every terminal write by its token.
     pub async fn execute_claimed(
         &self,
@@ -262,32 +326,39 @@ impl<'a> CompleteVerificationTaskUseCase<'a> {
         worker_id: &str,
         claimer: &dyn VerificationTaskClaimer,
     ) -> Result<CompletedVerificationTask, ApplicationError> {
+        let out_of_time = claim.task.is_out_of_time();
         if claim.task.task_id != request.task_id
-            || !matches!(
-                claim.task.status,
-                VerificationTaskStatus::InProgress | VerificationTaskStatus::PublishingEntitlement
-            )
+            || !(out_of_time
+                || matches!(
+                    claim.task.status,
+                    VerificationTaskStatus::InProgress
+                        | VerificationTaskStatus::PublishingEntitlement
+                ))
         {
             return Err(ApplicationError::InvalidVerificationTaskState {
                 message: "claimed completion requires the matching active task".to_owned(),
             });
         }
+        let task = claim.task.clone();
         let fenced_tasks = ClaimFencedTaskRepository {
             claim,
             claimer,
             worker_id,
             clock: self.clock,
         };
-        CompleteVerificationTaskUseCase::new(
+        let use_case = CompleteVerificationTaskUseCase::new(
             &fenced_tasks,
             self.content_locks,
             self.entitlements,
             self.verifiers,
             self.clock,
             self.verified_by.clone(),
-        )
-        .execute(request)
-        .await
+        );
+        if out_of_time {
+            use_case.recheck_payment(task).await
+        } else {
+            use_case.execute(request).await
+        }
     }
 
     async fn publish_entitlement_and_complete(
@@ -1001,6 +1072,47 @@ mod tests {
         );
         assert_eq!(stored[0].verification_result.criteria.len(), 1);
         assert!(stored[0].verification_result.criteria[0].satisfied);
+    }
+
+    #[tokio::test]
+    async fn expired_task_is_not_completed_without_a_worker_claim() {
+        let content_lock = content_lock_fixture(true);
+        let ended_at = datetime!(2026-05-29 12:00:30 UTC);
+        let expired = pending_task_for(&content_lock)
+            .transition_to(VerificationTaskStatus::InProgress, ended_at, None)
+            .unwrap()
+            .expire(VerificationTerminalReason::ProposalExpired, ended_at)
+            .unwrap();
+        let tasks = FakeTasks::new(Some(expired));
+        let content_locks = FakeContentLocks::new(Some(content_lock));
+        let entitlements = FakeEntitlements::default();
+        let verifier = FakeVerifier {
+            satisfied: true,
+            error: None,
+        };
+        let registry = FakeRegistry {
+            verifier: Some(&verifier),
+        };
+        let clock = SequenceClock::new(vec![datetime!(2026-05-29 12:01:00 UTC)]);
+        let use_case = CompleteVerificationTaskUseCase::new(
+            &tasks,
+            &content_locks,
+            &entitlements,
+            &registry,
+            &clock,
+            lock_server(),
+        );
+
+        let result = use_case
+            .execute(CompleteVerificationTaskRequest { task_id: task_id() })
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(ApplicationError::InvalidVerificationTaskState { .. })
+        ));
+        assert!(tasks.updates().is_empty());
+        assert!(entitlements.stored().is_empty());
     }
 
     #[tokio::test]

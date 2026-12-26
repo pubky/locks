@@ -273,19 +273,22 @@ impl MixedTaskClaimer for PostgresMixedTaskRepository {
             caller_now,
             expected,
             next_attempt_at,
-            |current, _| {
+            |current, database_now| {
                 let current = row_to_task(current.clone())?;
                 snapshot
                     .as_v1()
                     .validate_progress_from(current.snapshot.as_v1())
                     .map_err(invalid_state)?;
-                if snapshot.as_v1().root != MixedRootState::Pending {
-                    return Err(invalid_state("mixed retry requires pending root"));
-                }
-                Ok((
-                    snapshot.to_json().map_err(snapshot_error)?,
+                let root = snapshot.as_v1().root;
+                let limit = EvaluatorTaskKernel::payment_retry_limit(
+                    root == MixedRootState::Pending,
+                    root.is_out_of_time(),
                     snapshot.as_v1().deadline_at,
-                ))
+                    database_now,
+                    next_attempt_at,
+                )
+                .ok_or_else(|| invalid_state("mixed retry requires an open or timed out root"))?;
+                Ok((snapshot.to_json().map_err(snapshot_error)?, limit))
             },
         )
         .await?

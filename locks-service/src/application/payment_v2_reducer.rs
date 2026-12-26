@@ -1,12 +1,57 @@
 use crate::application::models::{
-    PaymentRequestStateV2, PaymentRootState, PaymentStateV2, PaymentTaskSnapshotV1,
-    VerificationTerminalReason,
+    PAYMENT_RECHECK_PERIOD, PaymentInvoiceState, PaymentProviderStatus, PaymentRequestStateV2,
+    PaymentRootState, PaymentStateV2, PaymentTaskSnapshotV1, VerificationTerminalReason,
 };
 use time::OffsetDateTime;
 
+/// Evaluates what is stored about a payment, without a new answer from the provider.
 pub fn reduce_payment_snapshot(
     snapshot: &mut PaymentTaskSnapshotV1,
     now: OffsetDateTime,
+) -> Result<(), String> {
+    reduce(snapshot, now, false)
+}
+
+/// Evaluates a payment whose provider status was just received.
+///
+/// After the deadline the provider decides whether the payment was made in time. The task stays
+/// pending until it has, but no longer than payments are checked after the deadline.
+pub fn reduce_payment_answer(
+    snapshot: &mut PaymentTaskSnapshotV1,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    reduce(snapshot, now, true)
+}
+
+/// Returns the satisfied snapshot of a task that ran out of time if `status` shows that it was paid
+/// by its deadline after all.
+pub fn recheck_payment_snapshot(
+    ended: &PaymentTaskSnapshotV1,
+    status: PaymentProviderStatus,
+    now: OffsetDateTime,
+) -> Result<Option<PaymentTaskSnapshotV1>, String> {
+    if !ended.root.is_out_of_time() {
+        return Ok(None);
+    }
+    let mut snapshot = ended.clone();
+    snapshot.root = PaymentRootState::Pending;
+    if snapshot.invoice == PaymentInvoiceState::Pending {
+        // The provider created the invoice, but its response never arrived.
+        snapshot.apply_create_response(
+            status.invoice_created_at,
+            status.proposal_expires_at,
+            status.deadline,
+        )?;
+    }
+    snapshot.apply_status(status)?;
+    reduce_payment_answer(&mut snapshot, now)?;
+    Ok((snapshot.root == PaymentRootState::Satisfied).then_some(snapshot))
+}
+
+fn reduce(
+    snapshot: &mut PaymentTaskSnapshotV1,
+    now: OffsetDateTime,
+    just_received: bool,
 ) -> Result<(), String> {
     snapshot.validate()?;
     if snapshot.root != PaymentRootState::Pending {
@@ -23,6 +68,9 @@ pub fn reduce_payment_snapshot(
         return Ok(());
     };
 
+    let out_of_time = now >= snapshot.deadline_at
+        && !(status.is_undecided(just_received)
+            && now < snapshot.deadline_at + PAYMENT_RECHECK_PERIOD);
     let has_qualifying_evidence = status.has_qualifying_evidence();
     let accepted_state = matches!(
         status.request_state,
@@ -31,7 +79,7 @@ pub fn reduce_payment_snapshot(
             | PaymentRequestStateV2::ActiveRecurring
     );
 
-    snapshot.root = if has_qualifying_evidence {
+    snapshot.root = if has_qualifying_evidence && !status.is_expired() {
         if accepted_state {
             PaymentRootState::Satisfied
         } else {
@@ -57,38 +105,25 @@ pub fn reduce_payment_snapshot(
             (PaymentRequestStateV2::InvalidConflict, _) => {
                 PaymentRootState::Failed(VerificationTerminalReason::VerificationConflict)
             }
-            (PaymentRequestStateV2::RecoveryRequired, _) if now >= snapshot.deadline_at => {
-                PaymentRootState::Failed(
-                    VerificationTerminalReason::VerificationUnavailableByDeadline,
-                )
-            }
-            (PaymentRequestStateV2::RecoveryRequired, _) => PaymentRootState::Pending,
-            (PaymentRequestStateV2::Proposed, PaymentStateV2::Undetected)
-                if now < status.proposal_expires_at =>
-            {
-                PaymentRootState::Pending
-            }
-            (
+            (PaymentRequestStateV2::RecoveryRequired, _)
+            | (
+                PaymentRequestStateV2::Proposed,
+                PaymentStateV2::Undetected | PaymentStateV2::Expired,
+            )
+            | (
                 PaymentRequestStateV2::Accepted
                 | PaymentRequestStateV2::ProofSubmitted
                 | PaymentRequestStateV2::ActiveRecurring,
                 PaymentStateV2::Undetected | PaymentStateV2::Detected | PaymentStateV2::Confirmed,
-            ) if now < snapshot.deadline_at => PaymentRootState::Pending,
-            (PaymentRequestStateV2::Proposed, PaymentStateV2::Undetected)
-                if now >= snapshot.deadline_at =>
-            {
-                PaymentRootState::Failed(
-                    VerificationTerminalReason::VerificationUnavailableByDeadline,
-                )
+            ) => {
+                if out_of_time {
+                    PaymentRootState::Failed(
+                        VerificationTerminalReason::VerificationUnavailableByDeadline,
+                    )
+                } else {
+                    PaymentRootState::Pending
+                }
             }
-            (
-                PaymentRequestStateV2::Accepted
-                | PaymentRequestStateV2::ProofSubmitted
-                | PaymentRequestStateV2::ActiveRecurring,
-                PaymentStateV2::Undetected | PaymentStateV2::Detected | PaymentStateV2::Confirmed,
-            ) => PaymentRootState::Failed(
-                VerificationTerminalReason::VerificationUnavailableByDeadline,
-            ),
             _ => PaymentRootState::Failed(VerificationTerminalReason::InvalidVerifierResponse),
         }
     };

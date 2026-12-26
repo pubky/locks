@@ -337,7 +337,10 @@ impl PaymentTaskSnapshotV1 {
     pub fn validate_progress_from(&self, current: &Self) -> Result<(), String> {
         current.validate()?;
         self.validate()?;
-        if current.root != PaymentRootState::Pending && self.root != current.root {
+        let paid_after_all =
+            current.root.is_out_of_time() && self.root == PaymentRootState::Satisfied;
+        if current.root != PaymentRootState::Pending && self.root != current.root && !paid_after_all
+        {
             return Err("terminal payment root cannot change".to_owned());
         }
         if self.schema_version != current.schema_version
@@ -589,16 +592,65 @@ impl PaymentProviderStatus {
         }
     }
 
-    pub(crate) fn is_zero_conf_eligible(&self) -> bool {
-        let eligible_lifecycle = matches!(
+    /// Whether the provider says that the purchase wasn't paid in time, as far as it knows now.
+    ///
+    /// Evidence next to that belongs to a payment that has disappeared again. It can still come
+    /// back.
+    pub(crate) fn is_expired(&self) -> bool {
+        self.request_state == PaymentRequestStateV2::ProposalExpired
+            || self.payment_state == PaymentStateV2::Expired
+    }
+
+    fn is_accepted(&self) -> bool {
+        matches!(
             self.request_state,
             PaymentRequestStateV2::Accepted
                 | PaymentRequestStateV2::ProofSubmitted
                 | PaymentRequestStateV2::ActiveRecurring
-        ) && matches!(
-            self.payment_state,
-            PaymentStateV2::Detected | PaymentStateV2::Confirmed
-        );
+        )
+    }
+
+    /// Whether the provider can still find that this purchase was paid by its deadline.
+    ///
+    /// The provider calls a payment expired once it knows that none was made in time. So an answer
+    /// that was `just_received` leaves the purchase open until then. An older one only does if it
+    /// shows the full payment, which then just waits for confirmations.
+    pub(crate) fn is_undecided(&self, just_received: bool) -> bool {
+        match self.payment_state {
+            PaymentStateV2::Expired => false,
+            PaymentStateV2::Undetected => {
+                just_received
+                    && (self.is_accepted() || self.request_state == PaymentRequestStateV2::Proposed)
+            }
+            PaymentStateV2::Detected | PaymentStateV2::Confirmed => {
+                self.is_accepted() && (just_received || self.shows_full_payment())
+            }
+        }
+    }
+
+    fn shows_full_payment(&self) -> bool {
+        match self.asset {
+            PaymentAssetV2::Btc => self
+                .current_sample
+                .as_ref()
+                .is_some_and(|sample| sample.amount_matched),
+            PaymentAssetV2::Usdt => self
+                .usdt_arbitrum
+                .as_ref()
+                .is_some_and(|transfer| transfer.amount_matched && transfer.paid_on_time),
+        }
+    }
+
+    /// Whether a graph condition that was met by the deadline counts together with this payment.
+    ///
+    /// The payment must have been seen in full by the deadline. If its latest sample is a later one,
+    /// the evidence for its confirmations shows that.
+    pub(crate) fn is_zero_conf_eligible(&self) -> bool {
+        let eligible_lifecycle = self.is_accepted()
+            && matches!(
+                self.payment_state,
+                PaymentStateV2::Detected | PaymentStateV2::Confirmed
+            );
         eligible_lifecycle
             && match self.asset {
                 PaymentAssetV2::Btc => self.current_sample.as_ref().is_some_and(|sample| {
@@ -607,7 +659,8 @@ impl PaymentProviderStatus {
                         PaymentSampleStatusV2::Detected | PaymentSampleStatusV2::Confirmed
                     ) && sample.outpoint.is_some()
                         && sample.amount_matched
-                        && sample.observed_at <= self.deadline
+                        && (sample.observed_at <= self.deadline
+                            || self.first_threshold_satisfied.is_some())
                 }),
                 PaymentAssetV2::Usdt => self.has_qualifying_evidence(),
             }
@@ -726,5 +779,11 @@ impl PaymentRootState {
             Self::Pending | Self::Satisfied => None,
             Self::Expired(reason) | Self::Failed(reason) => Some(reason),
         }
+    }
+
+    /// Whether only the passing of time ended the task.
+    pub fn is_out_of_time(self) -> bool {
+        self.terminal_reason()
+            .is_some_and(VerificationTerminalReason::is_time_limit)
     }
 }

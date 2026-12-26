@@ -20,6 +20,7 @@ pub mod graph_tasks;
 pub mod migrations;
 pub mod mixed_tasks;
 pub mod payment_drains;
+mod payment_rechecks;
 pub mod payment_tasks;
 mod proof_admission;
 pub mod reader_auth;
